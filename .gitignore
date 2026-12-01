@@ -86,3 +86,6 @@ tests/fixtures/effects_v3/
 
 # native-deps per-checkout locks and restore journals
 deps/.native-deps/
+
+# build-native.sh: Redis/Valkey source checkouts and installed binaries
+/.native/

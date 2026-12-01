@@ -14,12 +14,14 @@
 #
 # Environment overrides (all optional):
 #   CC, CXX          — compiler to use (default: clang / clang++)
-#   FALKORDB_SERVER  — server to build/run: redis or valkey (default: redis)
+#   FALKORDB_SERVER  — server to build/run: redis or valkey (default: valkey)
 #   REDIS_VERSION    — upstream redis git tag to build (default: 8.6.3)
 #   VALKEY_VERSION   — upstream valkey git tag to build (default: 9.1.2)
 #   REDIS_PORT       — port to listen on when --run is used (default: 6379)
 #   FALKORDB_ARGS    — extra module arguments (default: MAX_QUEUED_QUERIES 25 ...)
 #   DATA_DIR         — redis --dir value when --run is used (default: /tmp/falkordb-data)
+#   FALKORDB_REDIS_MIGRATION=1 — valkey only: start with --rdb-version-check relaxed
+#                      to load a Redis-written RDB once (see docs/valkey-migration.md)
 
 set -euo pipefail
 
@@ -347,6 +349,19 @@ echo
 # ---------------------------------------------------------------------------
 mkdir -p "${DATA_DIR}"
 
+# One-off Redis -> Valkey data migration, same as the Docker image's
+# FALKORDB_REDIS_MIGRATION=1 (build/runtime/run.sh): let Valkey read an RDB that
+# Redis 7.4+ wrote. See docs/valkey-migration.md; back up DATA_DIR first, and
+# save in Valkey's format (SAVE) before restarting without it.
+SERVER_EXTRA_ARGS=()
+if [ "${FALKORDB_REDIS_MIGRATION:-0}" = "1" ]; then
+    [ "${SERVER}" = "valkey" ] \
+        || die "FALKORDB_REDIS_MIGRATION=1 only applies to Valkey; set FALKORDB_SERVER=valkey"
+    SERVER_EXTRA_ARGS=(--rdb-version-check relaxed)
+    warn "FALKORDB_REDIS_MIGRATION=1: starting with --rdb-version-check relaxed."
+    warn "  Back up ${DATA_DIR}, then run SAVE and restart without the variable."
+fi
+
 if [ "${RUN}" -eq 1 ]; then
     bold "=== Starting FalkorDB on port ${REDIS_PORT} ==="
     info "Module:   ${SO}"
@@ -359,6 +374,7 @@ if [ "${RUN}" -eq 1 ]; then
         --protected-mode no \
         --port "${REDIS_PORT}" \
         --dir "${DATA_DIR}" \
+        "${SERVER_EXTRA_ARGS[@]}" \
         --loadmodule "${SO}" ${FALKORDB_ARGS}
 else
     bold "=== Build complete ==="
@@ -369,6 +385,7 @@ else
     echo "    --protected-mode no \\"
     echo "    --port ${REDIS_PORT} \\"
     echo "    --dir ${DATA_DIR} \\"
+    [ "${#SERVER_EXTRA_ARGS[@]}" -eq 0 ] || echo "    ${SERVER_EXTRA_ARGS[*]} \\"
     echo "    --loadmodule ${SO} \\"
     echo "    ${FALKORDB_ARGS}"
     echo
