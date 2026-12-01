@@ -6,15 +6,17 @@
 #
 # Usage:
 #   ./build-native.sh            # build everything, then print run instructions
-#   ./build-native.sh --run      # build everything, then start redis-server
+#   ./build-native.sh --run      # build everything, then start the server
 #   ./build-native.sh --skip-graphblas   # reuse existing libgraphblas.a
 #   ./build-native.sh --skip-redisearch  # reuse existing RediSearch build
-#   ./build-native.sh --skip-redis       # skip building redis-server from source
-#                                        # (uses the redis/valkey already on PATH)
+#   ./build-native.sh --skip-redis       # skip building the server from source
+#                                        # (uses <server>-server already on PATH)
 #
 # Environment overrides (all optional):
 #   CC, CXX          — compiler to use (default: clang / clang++)
+#   FALKORDB_SERVER  — server to build/run: redis or valkey (default: redis)
 #   REDIS_VERSION    — upstream redis git tag to build (default: 8.6.3)
+#   VALKEY_VERSION   — upstream valkey git tag to build (default: 9.1.2)
 #   REDIS_PORT       — port to listen on when --run is used (default: 6379)
 #   FALKORDB_ARGS    — extra module arguments (default: MAX_QUEUED_QUERIES 25 ...)
 #   DATA_DIR         — redis --dir value when --run is used (default: /tmp/falkordb-data)
@@ -50,16 +52,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CC="${CC:-clang}"
 CXX="${CXX:-clang++}"
+# Which server FalkorDB runs on: `valkey` (default) or `redis`.
+SERVER="${FALKORDB_SERVER:-valkey}"
 REDIS_VERSION="${REDIS_VERSION:-8.6.3}"
+VALKEY_VERSION="${VALKEY_VERSION:-9.1.2}"
+case "${SERVER}" in
+    redis)  SERVER_VERSION="${REDIS_VERSION}" ;;
+    valkey) SERVER_VERSION="${VALKEY_VERSION}" ;;
+    *)      echo "Unknown FALKORDB_SERVER '${SERVER}' (expected redis or valkey)"; exit 1 ;;
+esac
 REDIS_PORT="${REDIS_PORT:-6379}"
 DATA_DIR="${DATA_DIR:-/tmp/falkordb-data}"
 FALKORDB_ARGS="${FALKORDB_ARGS:-MAX_QUEUED_QUERIES 25 TIMEOUT 1000 RESULTSET_SIZE 10000}"
 JOBS="${JOBS:-$(nproc)}"
 
-# Where the built redis-server lands (only used when --skip-redis is NOT set).
-REDIS_INSTALL_DIR="${SCRIPT_DIR}/.native/redis-install"
-# Where to look for redis-server when using --skip-redis.
-SYSTEM_REDIS="$(command -v redis-server 2>/dev/null || true)"
+# Where the built server lands (only used when --skip-redis is NOT set).
+REDIS_INSTALL_DIR="${SCRIPT_DIR}/.native/${SERVER}-install"
+# Where to look for the server when using --skip-redis.
+SYSTEM_REDIS="$(command -v "${SERVER}-server" 2>/dev/null || true)"
 
 bold()  { printf '\033[1m%s\033[0m\n' "$*"; }
 info()  { printf '  \033[34m→\033[0m %s\n' "$*"; }
@@ -82,6 +92,17 @@ echo
 # Required tools
 for tool in git cmake cargo "${CC}" "${CXX}"; do
     command -v "${tool}" >/dev/null 2>&1 || die "'${tool}' not found — install it first"
+done
+
+# graph/build.rs strips linkme sections from libredisearch_rs.a with
+# llvm-objdump/llvm-objcopy (override via $LLVM_OBJDUMP/$LLVM_OBJCOPY). Fedora
+# ships them in the `llvm` package. Fail early: otherwise this only surfaces as
+# a panic at the very end of `cargo build`.
+for pair in "LLVM_OBJDUMP:llvm-objdump" "LLVM_OBJCOPY:llvm-objcopy"; do
+    IFS=: read -r var llvm_bin <<<"${pair}"
+    [ -n "${!var:-}" ] && continue
+    command -v "${llvm_bin}" >/dev/null 2>&1 \
+        || die "'${llvm_bin}' not found — install the 'llvm' package (Fedora: sudo dnf install llvm)"
 done
 
 # Fedora: openssl-devel is needed by Redis/RediSearch. zlib.h is provided by
@@ -150,11 +171,17 @@ _find_graphblas_a() {
     for d in "${GRAPHBLAS_INSTALL_PREFIX}/lib" "${GRAPHBLAS_INSTALL_PREFIX}/lib64"; do
         [ -f "${d}/libgraphblas.a" ] && echo "${d}/libgraphblas.a" && return
     done
+    # Not found is not an error: avoid a non-zero status tripping `set -e`
+    # in the caller's `VAR="$(...)"` assignment.
+    return 0
 }
 GRAPHBLAS_A="$(_find_graphblas_a)"
 
 if [ "${SKIP_GRAPHBLAS}" -eq 1 ]; then
-    [ -n "${GRAPHBLAS_A}" ] || die "--skip-graphblas set but libgraphblas.a not found under ${GRAPHBLAS_INSTALL_PREFIX}/lib[64]; run without the flag first"
+    # Only older trees (with graphblas.sh) install libgraphblas.a up front.
+    if [ -f "${SCRIPT_DIR}/graphblas.sh" ]; then
+        [ -n "${GRAPHBLAS_A}" ] || die "--skip-graphblas set but libgraphblas.a not found under ${GRAPHBLAS_INSTALL_PREFIX}/lib[64]; run without the flag first"
+    fi
     ok "Skipping GraphBLAS build (--skip-graphblas)"
 elif [ -n "${GRAPHBLAS_A}" ]; then
     ok "libgraphblas.a already present at ${GRAPHBLAS_A} — skipping build (pass --skip-graphblas to suppress this message)"
@@ -169,14 +196,15 @@ else
             LAGRAPH_INSTALL_DIR="${LAGRAPH_INSTALL_DIR}" \
             LIBOMP_PREFIX="${LIBOMP_PREFIX}" \
             bash "${SCRIPT_DIR}/graphblas.sh"
+        # Re-probe after install — cmake may have chosen lib or lib64.
+        GRAPHBLAS_A="$(_find_graphblas_a)"
+        [ -n "${GRAPHBLAS_A}" ] || die "graphblas.sh completed but libgraphblas.a not found under ${GRAPHBLAS_INSTALL_PREFIX}/lib[64]"
+        ok "GraphBLAS + LAGraph built: ${GRAPHBLAS_A}"
     else
-        warn "graphblas.sh not found — GraphBLAS/LAGraph will be built by"
-        warn "native-deps during 'cargo build' (step 5); CC/CXX are exported."
+        # graph/build.rs resolves GraphBLAS/LAGraph itself via native-deps and
+        # links the archives from its own cache; nothing to install here.
+        ok "GraphBLAS + LAGraph will be built by native-deps during 'cargo build' (step 5)"
     fi
-    # Re-probe after install — cmake may have chosen lib or lib64.
-    GRAPHBLAS_A="$(_find_graphblas_a)"
-    [ -n "${GRAPHBLAS_A}" ] || die "graphblas.sh completed but libgraphblas.a not found under ${GRAPHBLAS_INSTALL_PREFIX}/lib[64]"
-    ok "GraphBLAS + LAGraph built: ${GRAPHBLAS_A}"
 fi
 echo
 
@@ -210,57 +238,72 @@ fi
 echo
 
 # ---------------------------------------------------------------------------
-# Step 4 — Build redis-server from source
+# Step 4 — Build the server (redis or valkey) from source
 # ---------------------------------------------------------------------------
-bold "--- Step 4/5: building redis-server ---"
+bold "--- Step 4/5: building ${SERVER}-server ---"
 
 if [ "${SKIP_REDIS}" -eq 1 ]; then
     if [ -z "${SYSTEM_REDIS}" ]; then
-        die "--skip-redis set but no redis-server found on PATH"
+        die "--skip-redis set but no ${SERVER}-server found on PATH"
     fi
     REDIS_SERVER="${SYSTEM_REDIS}"
-    warn "Using system redis-server: ${REDIS_SERVER}"
-    warn "  Note: this may be Valkey or a different Redis fork/version."
+    warn "Using system ${SERVER}-server: ${REDIS_SERVER}"
+    warn "  Note: this may be a different fork/version than ${SERVER_VERSION}."
     "${REDIS_SERVER}" --version
-elif [ -x "${REDIS_INSTALL_DIR}/bin/redis-server" ]; then
-    REDIS_SERVER="${REDIS_INSTALL_DIR}/bin/redis-server"
-    ok "redis-server already built at ${REDIS_SERVER} — skipping"
+elif [ -x "${REDIS_INSTALL_DIR}/bin/${SERVER}-server" ]; then
+    REDIS_SERVER="${REDIS_INSTALL_DIR}/bin/${SERVER}-server"
+    ok "${SERVER}-server already built at ${REDIS_SERVER} — skipping"
     "${REDIS_SERVER}" --version
 else
     mkdir -p "${SCRIPT_DIR}/.native"
-    REDIS_SRC="${SCRIPT_DIR}/.native/redis-src"
+    REDIS_SRC="${SCRIPT_DIR}/.native/${SERVER}-src"
+    # Same per-server make settings as build/build-server.sh (the Docker recipe).
+    # Both servers' Makefiles build with -Werror=deprecated-declarations; OpenSSL
+    # 4.0 (Fedora 45) deprecates X509_NAME_get_text_by_NID used in src/tls.c, so
+    # demote that one diagnostic back to a warning. The flags variable is
+    # REDIS_CFLAGS on redis and SERVER_CFLAGS on valkey; passing both is harmless.
+    SERVER_MAKE_ARGS=(
+        BUILD_TLS=yes
+        CC="${CC}" CXX="${CXX}"
+        REDIS_CFLAGS="-Wno-error=deprecated-declarations"
+        SERVER_CFLAGS="-Wno-error=deprecated-declarations"
+    )
+    case "${SERVER}" in
+        redis)  SERVER_REPO=https://github.com/redis/redis.git
+                SERVER_MAKE_ARGS+=(BUILD_WITH_MODULES=no) ;;
+        valkey) SERVER_REPO=https://github.com/valkey-io/valkey.git
+                SERVER_MAKE_ARGS+=(USE_REDIS_SYMLINKS=no) ;;
+    esac
+
     # Always wipe the source tree before cloning: a prior failed build may have
     # left stale .o files compiled by a different compiler (e.g. clang emitting
     # LLVM IR bitcode), which the current linker (GCC/ld) cannot process.
     rm -rf "${REDIS_SRC}"
-    info "Cloning redis ${REDIS_VERSION}..."
-    git clone --depth 1 --branch "${REDIS_VERSION}" \
-        https://github.com/redis/redis.git "${REDIS_SRC}"
+    info "Cloning ${SERVER} ${SERVER_VERSION}..."
+    git clone --depth 1 --branch "${SERVER_VERSION}" "${SERVER_REPO}" "${REDIS_SRC}"
 
     info "Patching protected-mode default to 0..."
     sed -ri 's!^( *createBoolConfig[(]"protected-mode",.*, *)1( *,.*[)],)$!\10\2!' \
         "${REDIS_SRC}/src/config.c"
     grep -E '^ *createBoolConfig[(]"protected-mode",.*, *0 *,.*[)],$' \
         "${REDIS_SRC}/src/config.c" >/dev/null \
-        || die "protected-mode patch failed — check redis version"
+        || die "protected-mode patch failed — check ${SERVER} version"
 
-    info "Building redis (this takes 1-2 minutes)..."
+    info "Building ${SERVER} (this takes 1-2 minutes)..."
     # Pass CC/CXX to every make invocation so the compiler is consistent across
-    # compilation AND linking. Redis's Makefile auto-detects clang via CC and
+    # compilation AND linking. The Makefile auto-detects clang via CC and
     # adjusts flags accordingly; mixing compilers (clang compile + gcc link)
     # produces LLVM IR bitcode .o files that the system linker cannot process.
-    make -C "${REDIS_SRC}" -j"${JOBS}" \
-        BUILD_TLS=yes BUILD_WITH_MODULES=no \
-        CC="${CC}" CXX="${CXX}" \
-        all
+    make -C "${REDIS_SRC}" -j"${JOBS}" "${SERVER_MAKE_ARGS[@]}" all
 
-    make -C "${REDIS_SRC}" \
-        CC="${CC}" CXX="${CXX}" \
+    # Same flags as above: `install` depends on `all`, and a changed flag set
+    # would trigger a full rebuild without the -Wno-error override.
+    make -C "${REDIS_SRC}" "${SERVER_MAKE_ARGS[@]}" \
         PREFIX="${REDIS_INSTALL_DIR}" install
-    strip "${REDIS_INSTALL_DIR}/bin/redis-server" \
-          "${REDIS_INSTALL_DIR}/bin/redis-cli"
-    REDIS_SERVER="${REDIS_INSTALL_DIR}/bin/redis-server"
-    ok "redis-server built: $(${REDIS_SERVER} --version)"
+    strip "${REDIS_INSTALL_DIR}/bin/${SERVER}-server" \
+          "${REDIS_INSTALL_DIR}/bin/${SERVER}-cli"
+    REDIS_SERVER="${REDIS_INSTALL_DIR}/bin/${SERVER}-server"
+    ok "${SERVER}-server built: $(${REDIS_SERVER} --version)"
 fi
 echo
 
@@ -278,9 +321,12 @@ cd "${SCRIPT_DIR}"
 export CC="${CC}"
 export CXX="${CXX}"
 export LIBOMP_PREFIX="${LIBOMP_PREFIX}"
-# graph/build.rs looks up GRAPHBLAS_LIB_DIR; point it at the directory that
-# actually holds libgraphblas.a (lib/ on Debian/Ubuntu, lib64/ on Fedora/RHEL).
-export GRAPHBLAS_LIB_DIR="$(dirname "${GRAPHBLAS_A}")"
+# Older trees: point graph/build.rs at the directory that actually holds
+# libgraphblas.a (lib/ on Debian/Ubuntu, lib64/ on Fedora/RHEL). Newer trees
+# resolve it through native-deps and leave GRAPHBLAS_A empty.
+if [ -n "${GRAPHBLAS_A}" ]; then
+    export GRAPHBLAS_LIB_DIR="$(dirname "${GRAPHBLAS_A}")"
+fi
 
 cargo build --release
 
@@ -304,11 +350,11 @@ mkdir -p "${DATA_DIR}"
 if [ "${RUN}" -eq 1 ]; then
     bold "=== Starting FalkorDB on port ${REDIS_PORT} ==="
     info "Module:   ${SO}"
-    info "Redis:    ${REDIS_SERVER}"
+    info "Server:   ${REDIS_SERVER}"
     info "Data dir: ${DATA_DIR}"
     info "Args:     ${FALKORDB_ARGS}"
     echo
-    # exec so signals go directly to redis-server
+    # exec so signals go directly to the server
     exec "${REDIS_SERVER}" \
         --protected-mode no \
         --port "${REDIS_PORT}" \

@@ -83,7 +83,15 @@ impl Ctx<'_> {
             // Not rustc: CI's fuzz job links the image's stable-built archive
             // into a nightly-built target, a pairing that works and that a
             // rustc-keyed lookup would turn into a rebuild with no sources.
-            Dep::RediSearch => m.set("san", self.san.unwrap_or("none")),
+            Dep::RediSearch => {
+                let patch = self.root.join("build/redisearch/valkey_server_events.patch");
+                if patch.exists() {
+                    let patch_hash = hash_file(&patch)
+                        .map_err(|e| err!("cannot read {}: {e}", patch.display()))?;
+                    m.set("patch", patch_hash);
+                }
+                m.set("san", self.san.unwrap_or("none"));
+            }
         }
         Ok(m)
     }

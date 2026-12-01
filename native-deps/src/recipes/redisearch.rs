@@ -44,6 +44,7 @@ pub fn build(
     // `src/redisearch_rs/ffi/build.rs` resolves its include paths relative to
     // the nearest ancestor containing a `.git`, and panics if there is none.
     super::ensure_git_root(&source, &mut guard)?;
+    apply_patch(ctx, &source, &mut guard)?;
     relax_vecsim_warnings(&source, &mut guard)?;
     include_string_in_vec_utils(&source, &mut guard)?;
     guard_tiered_factory_include(&source, &mut guard)?;
@@ -198,6 +199,32 @@ fn install_nightly_rust_src(source: &Path) -> Result<()> {
     Ok(())
 }
 
+fn apply_patch(
+    ctx: &Ctx<'_>,
+    source: &Path,
+    guard: &mut SourceGuard,
+) -> Result<()> {
+    let patch = ctx.root.join("build/redisearch/valkey_server_events.patch");
+    if !patch.exists() {
+        return Ok(());
+    }
+    // The patch touches src/notifications.c; snapshot it so the submodule
+    // goes back to pristine when this build finishes.
+    guard.snapshot(&source.join("src/notifications.c"))?;
+    super::ensure_git_root(source, guard)?;
+    log(&format!("applying {}", patch.display()));
+    run_isolated(
+        "git",
+        &[
+            OsStr::new("apply"),
+            OsStr::new("--ignore-whitespace"),
+            patch.as_os_str(),
+        ],
+        source,
+        &BTreeMap::new(),
+    )
+}
+
 fn collect(
     source: &Path,
     entry: &Path,
@@ -325,9 +352,11 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{VECSIM_VEC_UTILS, collect, include_string_in_vec_utils};
+    use super::{VECSIM_VEC_UTILS, apply_patch, collect, include_string_in_vec_utils};
+    use crate::lock::LockFile;
     use crate::recipes::SourceGuard;
     use crate::testing::TempDir;
+    use crate::toolchain::Toolchain;
 
     fn put(
         path: &Path,
@@ -441,5 +470,50 @@ mod tests {
             fs::read_to_string(source.join(VECSIM_VEC_UTILS)).unwrap(),
             moved
         );
+    }
+
+    #[test]
+    fn server_events_patch_applies_and_restores() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let patch = root.join("build/redisearch/valkey_server_events.patch");
+        assert!(patch.exists(), "patch file must exist: {}", patch.display());
+
+        let source = root.join("deps/RediSearch");
+        if !source.join("src/notifications.c").exists() {
+            return;
+        }
+
+        let tmp = TempDir::new("redisearch-patch");
+        let mut guard = SourceGuard::new(tmp.0.join("journal"), "rev1").unwrap();
+        let notifications_path = source.join("src/notifications.c");
+        let original = fs::read_to_string(&notifications_path).unwrap();
+
+        let lock = LockFile::load(root).unwrap();
+        let toolchain = Toolchain {
+            cc: None,
+            cxx: None,
+            cc_version: String::new(),
+            cxx_version: String::new(),
+            target: String::new(),
+            openmp: crate::toolchain::OpenMp::Auto,
+        };
+        let ctx = crate::recipes::Ctx {
+            root,
+            lock: &lock,
+            toolchain: &toolchain,
+            prejit_harvest: false,
+            san: None,
+        };
+
+        apply_patch(&ctx, &source, &mut guard).unwrap();
+        let patched = fs::read_to_string(&notifications_path).unwrap();
+        assert!(
+            patched.contains("RedisModule_IsSubEventSupported(RedisModuleEvent_ClusterSlotMigration"),
+            "patched file must contain guarded check"
+        );
+
+        drop(guard);
+        let restored = fs::read_to_string(&notifications_path).unwrap();
+        assert_eq!(restored, original, "submodule must be restored to original state");
     }
 }

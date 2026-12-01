@@ -67,17 +67,21 @@ VECSIM_SPACES_CMAKE="deps/VectorSimilarity/src/VecSim/spaces/CMakeLists.txt"
 # but svs.h requires SVS headers that are only present when USE_SVS=ON. Guard
 # the include so non-SVS builds compile cleanly.
 TIERED_FACTORY_H="deps/VectorSimilarity/src/VecSim/index_factories/tiered_factory.h"
+NOTIFICATIONS_C="src/notifications.c"
 VECSIM_BACKUP="$(mktemp)"
 VECSIM_SPACES_BACKUP="$(mktemp)"
 TIERED_FACTORY_BACKUP="$(mktemp)"
+NOTIFICATIONS_BACKUP="$(mktemp)"
 cp "$VECSIM_CMAKE" "$VECSIM_BACKUP"
 cp "$VECSIM_SPACES_CMAKE" "$VECSIM_SPACES_BACKUP"
 cp "$TIERED_FACTORY_H" "$TIERED_FACTORY_BACKUP"
+cp "$NOTIFICATIONS_C" "$NOTIFICATIONS_BACKUP"
 restore_vecsim() {
   cp "$VECSIM_BACKUP" "$VECSIM_CMAKE" 2>/dev/null || true
   cp "$VECSIM_SPACES_BACKUP" "$VECSIM_SPACES_CMAKE" 2>/dev/null || true
   cp "$TIERED_FACTORY_BACKUP" "$TIERED_FACTORY_H" 2>/dev/null || true
-  rm -f "$VECSIM_BACKUP" "$VECSIM_SPACES_BACKUP" "$TIERED_FACTORY_BACKUP"
+  cp "$NOTIFICATIONS_BACKUP" "$NOTIFICATIONS_C" 2>/dev/null || true
+  rm -f "$VECSIM_BACKUP" "$VECSIM_SPACES_BACKUP" "$TIERED_FACTORY_BACKUP" "$NOTIFICATIONS_BACKUP"
 }
 trap restore_vecsim EXIT
 if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -88,6 +92,11 @@ else
   sed -i 's/-Werror//g' "$VECSIM_CMAKE"
   sed -i 's/-Werror//g' "$VECSIM_SPACES_CMAKE"
   sed -i 's|#include "VecSim/algorithms/svs/svs_tiered.h"|#if HAVE_SVS\n#include "VecSim/algorithms/svs/svs_tiered.h"\n#endif|' "$TIERED_FACTORY_H"
+fi
+
+PATCH_FILE="$ROOT/build/redisearch/valkey_server_events.patch"
+if [ -f "$PATCH_FILE" ]; then
+  git apply --ignore-whitespace "$PATCH_FILE"
 fi
 
 # Build RediSearch 8.6 as an embeddable STATIC library:
