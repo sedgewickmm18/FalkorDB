@@ -1,8 +1,12 @@
 # FalkorDB RPM: packages the prebuilt libfalkordb.so Redis module together with
-# a systemd service that runs redis-server with the module loaded.
+# a systemd service that runs the bundled Valkey/Redis server with the module loaded.
 #
 # The module is built beforehand (see build-native.sh / `cargo build --release`);
 # this spec only installs it. Use packaging/rpm/build-rpm.sh to drive rpmbuild.
+#
+# The bundled server (Valkey by default, Redis with FALKORDB_SERVER=redis) must
+# be the one that wrote the data in /var/lib/falkordb: Redis cannot read a
+# Valkey dump.rdb ("Wrong signature") and vice versa.
 
 %global debug_package %{nil}
 %global __strip /bin/true
@@ -25,19 +29,19 @@ Source0:        %{fdb_so}
 Source1:        falkordb.service
 Source2:        falkordb.conf
 Source3:        falkordb.sysusers
-Source4:        redis-server
+Source4:        falkordb-server
 
 BuildRequires:  systemd-rpm-macros
 %{?sysusers_requires_compat}
 %{?systemd_requires}
-# A private upstream redis-server is bundled: the module crashes on load under
-# Valkey (Fedora's redis-server), so the distro server cannot be used.
+# A private upstream server is bundled (built by build-native.sh), so the
+# distro valkey/redis packages are neither required nor used.
 ExclusiveArch:  x86_64 aarch64
 
 %description
 FalkorDB is a low-latency graph database built as a Redis module. This package
 installs the module, a default configuration in /etc/falkordb/falkordb.conf and
-the falkordb.service systemd unit that runs the bundled redis-server with the
+the falkordb.service systemd unit that runs the bundled server with the
 module loaded as the unprivileged "falkordb" user.
 
 %prep
@@ -51,7 +55,7 @@ install -D -m 0755 %{SOURCE0} %{buildroot}%{_libdir}/falkordb/falkordb.so
 install -D -m 0644 %{SOURCE1} %{buildroot}%{_unitdir}/falkordb.service
 install -D -m 0640 %{SOURCE2} %{buildroot}%{_sysconfdir}/falkordb/falkordb.conf
 install -D -m 0644 %{SOURCE3} %{buildroot}%{_sysusersdir}/falkordb.conf
-install -D -m 0755 %{SOURCE4} %{buildroot}%{fdb_libexec}/redis-server
+install -D -m 0755 %{SOURCE4} %{buildroot}%{fdb_libexec}/falkordb-server
 install -d -m 0750 %{buildroot}%{_sharedstatedir}/falkordb
 
 %pre
@@ -68,7 +72,7 @@ install -d -m 0750 %{buildroot}%{_sharedstatedir}/falkordb
 
 %files
 %{_libdir}/falkordb/falkordb.so
-%{fdb_libexec}/redis-server
+%{fdb_libexec}/falkordb-server
 %{_unitdir}/falkordb.service
 %{_sysusersdir}/falkordb.conf
 %dir %attr(0750,root,falkordb) %{_sysconfdir}/falkordb
