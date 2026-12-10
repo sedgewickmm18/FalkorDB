@@ -52,8 +52,6 @@
 //! range, yielding `(row, col)` pairs. It attaches a `GxB_Iterator` to a
 //! snapshot (Arc-cloned) of the underlying `GrB_Matrix`.
 
-#![allow(clippy::doc_markdown)]
-
 use std::{
     marker::PhantomData,
     mem::{ManuallyDrop, MaybeUninit},
@@ -121,7 +119,6 @@ use super::{
 /// fail. The caller (Redis module-load path) should propagate this as
 /// `Status::Err` so Redis refuses to load the module rather than aborting
 /// the whole server process.
-#[allow(clippy::similar_names)]
 pub fn init(
     user_malloc_function: Option<unsafe extern "C" fn(arg1: usize) -> *mut c_void>,
     user_calloc_function: Option<unsafe extern "C" fn(arg1: usize, arg2: usize) -> *mut c_void>,
@@ -959,6 +956,7 @@ impl<T> Matrix<T> {
         self.has_pending.store(false, Ordering::Relaxed);
     }
 
+    /// `self = self - struct(b)`
     pub fn remove_all<U>(
         &mut self,
         b: &Matrix<U>,
@@ -969,7 +967,7 @@ impl<T> Matrix<T> {
                 b.inner(),
                 null_mut(),
                 self.inner(),
-                GrB_DESC_RCT0,
+                GrB_DESC_RSCT0,
             );
             debug_assert_eq!(info, GrB_Info::GrB_SUCCESS);
         }
@@ -1000,6 +998,8 @@ impl<T> Matrix<T> {
         self.has_pending.store(true, Ordering::Relaxed);
     }
 
+    // NOTE: despite the name this is a set difference, not a selection:
+    // `self<¬mask, replace> = a`, i.e. `self = a - struct(mask)`.
     pub fn select(
         &mut self,
         mask: &Matrix<bool>,
@@ -1011,7 +1011,7 @@ impl<T> Matrix<T> {
                 mask.inner(),
                 null_mut(),
                 a.inner(),
-                GrB_DESC_RCT0,
+                GrB_DESC_RSCT0,
             );
             debug_assert_eq!(info, GrB_Info::GrB_SUCCESS);
         }
@@ -1648,10 +1648,10 @@ impl Matrix<bool> {
     /// directly on the base/dp/dm layers of a versioned matrix (or a
     /// `Tensor`'s forward adjacency), mirroring C FalkorDB's `Delta_mxm`.
     ///
-    /// Computes `(self * (m + dp))<!(self * dm)>` without first materializing
-    /// the merged matrix. In the common read-only case (`dp.nvals() == 0 &&
-    /// dm.nvals() == 0`) this is a single `GrB_mxm` against `m`, avoiding
-    /// the eWiseAdd that a materialized merge would otherwise pay.
+    /// Computes `self * (m - dm + dp)` (`dm ⊆ m`) without materializing the
+    /// merged matrix (path counts keep outputs a live edge still reaches; see
+    /// below). In the read-only case (`dp`, `dm` empty) this is a single
+    /// `GrB_mxm` against `m`, avoiding the eWiseAdd a merge would pay.
     ///
     /// Accepts layers of any element type: the `ANY_PAIR_BOOL` semiring only
     /// inspects the sparsity pattern, so a UINT64 relationship matrix (inline

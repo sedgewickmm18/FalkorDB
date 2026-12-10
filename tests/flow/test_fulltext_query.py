@@ -370,3 +370,36 @@ class testFulltextIndexQuery():
         )
         self.env.assertEqual(len(result.result_set), 5)
         self.env.assertEqual([row[0] for row in result.result_set], [0, 1, 2, 3, 4])
+
+    def test06_fulltext_query_non_string_arguments(self):
+        # a non-string label / relationship type or query matches nothing:
+        # no rows, not an error (as C)
+        for q in ["CALL db.idx.fulltext.queryNodes(1, 2)",
+                  "CALL db.idx.fulltext.queryNodes(null, 'hello')",
+                  "CALL db.idx.fulltext.queryNodes('L1', 1)",
+                  "CALL db.idx.fulltext.queryRelationships(1, 2)",
+                  "CALL db.idx.fulltext.queryRelationships('E', null)"]:
+            self.env.assertEqual(self.graph.query(q).result_set, [])
+
+        # only the rows with a non-string label are dropped
+        result = self.graph.query(
+            """UNWIND [1, 'L1'] AS l
+            CALL db.idx.fulltext.queryNodes(l, 'hello') YIELD node
+            RETURN l, node.v""")
+        self.env.assertEqual(result.result_set, [['L1', 'hello redis world']])
+
+    def test07_deleted_node_leaves_no_document(self):
+        # a node whose indexed attribute was removed before it was deleted:
+        # REMOVE republishes its document with no fields, so the delete must
+        # drop that document too, or a '*' query returns the deleted node
+        g = self.db.select_graph("fulltext_ghost")
+        try:
+            g.query("CREATE FULLTEXT INDEX FOR (n:G) ON (n.name)")
+            wait_for_indices_to_sync(g)
+            g.query("CREATE (:G {name: 'x', age: 1}), (:G {name: 'y'})")
+            g.query("MATCH (n:G {name: 'x'}) REMOVE n.name")
+            g.query("MATCH (n:G) WHERE n.name IS NULL DELETE n")
+            res = g.query("CALL db.idx.fulltext.queryNodes('G', '*') YIELD node RETURN node.name")
+            self.env.assertEqual(res.result_set, [['y']])
+        finally:
+            g.delete()

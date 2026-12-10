@@ -7,6 +7,7 @@ use crate::{
     },
     redis_type::{GRAPH_TYPE, key_holds_graph, wrong_type_compat},
 };
+use arcstr::ArcStr;
 use graph::effects::EffectsBuffer;
 use graph::effects::announce::{AnnouncedConstraint, SchemaBaseline};
 use graph::entity_type::EntityType;
@@ -70,8 +71,8 @@ fn is_valid_identifier(name: &str) -> bool {
 fn register_constraint_schema(
     g: &mut graph::graph::graph::Graph,
     entity_type: EntityType,
-    label: &Arc<String>,
-    properties: &[Arc<String>],
+    label: &ArcStr,
+    properties: &[ArcStr],
 ) {
     match entity_type {
         EntityType::Node => {
@@ -90,8 +91,8 @@ fn find_status(
     g: &graph::graph::graph::Graph,
     ct: ConstraintType,
     entity_type: EntityType,
-    label: &Arc<String>,
-    properties: &[Arc<String>],
+    label: &ArcStr,
+    properties: &[ArcStr],
 ) -> Option<ConstraintStatus> {
     g.constraints()
         .iter()
@@ -149,8 +150,8 @@ fn find_status(
 pub struct Settling {
     pub ct: ConstraintType,
     pub entity_type: EntityType,
-    pub label: Arc<String>,
-    pub properties: Vec<Arc<String>>,
+    pub label: ArcStr,
+    pub properties: Vec<ArcStr>,
 }
 
 /// How long a settling thread will keep trying before it gives up.
@@ -217,7 +218,13 @@ pub fn settle_constraint(
             // `attempt_settle` has dropped its session, and with it the GIL and
             // the write lock — so sleeping is safe. A pause or failover ends, and
             // a stale version is rebuilt on top of the commit that overtook it.
-            Err(reason @ (WriteAbort::ReplicaTrafficPaused | WriteAbort::Stale)) => {
+            // (`NeedsWriteLock` is a concurrent writer's, which this never is; were it
+            // one, running again would take the lock.)
+            Err(
+                reason @ (WriteAbort::ReplicaTrafficPaused
+                | WriteAbort::Stale
+                | WriteAbort::NeedsWriteLock),
+            ) => {
                 if Instant::now() >= deadline {
                     for c in announce {
                         log_warning(format!(
@@ -229,7 +236,7 @@ pub fn settle_constraint(
                             c.label,
                             c.properties
                                 .iter()
-                                .map(|p| p.as_str())
+                                .map(arcstr::ArcStr::as_str)
                                 .collect::<Vec<_>>()
                                 .join(", "),
                             RETRY_BUDGET.as_secs(),
@@ -309,7 +316,7 @@ fn attempt_settle(
     // Escalation takes the global lock before the write lock (#726) and keeps the
     // commit Arc-swap under it, so it cannot race a BGSAVE fork (#452) — the same
     // shape as bulk_insert's Phase 2.
-    session.upgrade_to_write(None)?;
+    session.upgrade_to_write(None, true)?;
     // A refusal from `commit` comes back as the `WriteAbort` it maps to, not
     // flattened: the retry loop treats a stale version (retry) and an invalid
     // one (permanent) as opposites. Answering one bool for refusals once made
@@ -370,7 +377,7 @@ fn attempt_settle(
                         c.label,
                         c.properties
                             .iter()
-                            .map(|p| p.as_str())
+                            .map(arcstr::ArcStr::as_str)
                             .collect::<Vec<_>>()
                             .join(", "),
                     )),
@@ -432,7 +439,7 @@ pub fn graph_constraint(
             "Label name {label_str} is invalid"
         )));
     }
-    let label = Arc::new(label_str.to_string());
+    let label = ArcStr::from(label_str);
 
     // PROPERTIES keyword
     let props_kw = args.next_str()?;
@@ -460,7 +467,7 @@ pub fn graph_constraint(
                 "Property name {prop_str} is invalid"
             )));
         }
-        let prop = Arc::new(prop_str.to_string());
+        let prop = ArcStr::from(prop_str);
         if properties.contains(&prop) {
             return Err(ValkeyError::String(
                 "Properties cannot contain duplicates".into(),
@@ -475,7 +482,7 @@ pub fn graph_constraint(
     }
 
     // Open or create graph. `graph_key` is the key that holds it.
-    let key = ctx.open_key_writable(&key_str);
+    let key = ctx.open_key_writable(&key_str)?;
     let (graph, graph_key) = if let Some(g) = key
         .get_value::<Arc<RwLock<ThreadedGraph>>>(&GRAPH_TYPE)
         .map_err(wrong_type_compat)?
@@ -496,7 +503,7 @@ pub fn graph_constraint(
         // rebuilt from that name (`GraphContext_SetKey`) — not at the key the
         // command addressed, which differs once it holds a NUL.
         let created_at = c_graph_key(ctx, &key_str);
-        let create_key = ctx.open_key_writable(&created_at);
+        let create_key = ctx.open_key_writable(&created_at)?;
         create_key
             .set_value(&GRAPH_TYPE, g.clone())
             .map_err(wrong_type_compat)?;
@@ -551,7 +558,7 @@ pub fn graph_constraint(
             let ctx = Context::new(ts_ctx);
             let result = {
                 let session = QuerySession::begin(&graph);
-                match session.upgrade_to_write(None) {
+                match session.upgrade_to_write(None, true) {
                     // Under the GIL `upgrade_to_write` took, which nothing that
                     // moves or drops the key can pass until this command has
                     // committed and announced.
@@ -590,8 +597,8 @@ struct ConstraintRequest {
     is_create: bool,
     ct: ConstraintType,
     entity_type: EntityType,
-    label: Arc<String>,
-    properties: Vec<Arc<String>>,
+    label: ArcStr,
+    properties: Vec<ArcStr>,
 }
 
 /// Create or drop the constraint, commit, and announce it. The caller holds the
@@ -654,7 +661,7 @@ fn apply_constraint(
             if needs_background_validation {
                 std::thread::spawn({
                     let graph = graph.clone();
-                    let label = Arc::clone(label);
+                    let label = ArcStr::clone(label);
                     let properties = properties.clone();
                     let key = key.to_vec();
                     let was_replicated = is_replayed;

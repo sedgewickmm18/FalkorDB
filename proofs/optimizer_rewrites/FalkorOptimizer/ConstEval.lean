@@ -1,27 +1,19 @@
 import FalkorOptimizer.Basic
 /-
-# The plan-time constant evaluator is sound (since #2904)
+# The plan-time constant evaluator is sound
 
 `eliminate_true_filters` removes a `Filter` (or one `AND` conjunct) when
 `is_constant_true` holds: `ExprEval::constant().eval(..)` — the *same* `eval_node`
 as at runtime, run with no row and no runtime — returns `Ok(Bool(true))`
-(eliminate_true_filters.rs:48-71). Every variable then evaluates to an error
+(eliminate_true_filters.rs). Every variable then evaluates to an error
 ("Variable … not found"), and so do parameters, properties of entities and
-function calls (`self.rt()?`, eval.rs:278-282).
+function calls (`self.rt()?`, eval.rs).
 
 Soundness needs: whenever an operator's result is `Ok`, every child it consulted
-was `Ok`, i.e. no operator swallows a child's error. Before #2904 the `Pow` arm
-did (`flat_map` over `Result`), so `WHERE x ^ true` was folded to `true`
-(#2902). Since #2904 every modelled arm propagates
+was `Ok`, i.e. no operator swallows a child's error. Every modelled arm propagates
 errors with `?`, and `constEval_sound` proves the constant verdict is the runtime
 verdict on every row; this discharges `eliminate_whole_filter`'s and
 `andLoop_drop_true`'s hypotheses (`constTrue_filter`, `andLoop_drop_constTrue`).
-
-| here | there |
-| --- | --- |
-| `evalG look` | `ExprEval::eval_node` with variable lookup `look` (`resolve_var`, eval.rs:287-293) |
-| `constEval`  | `ExprEval::constant().eval(.., NO_ROW, None)` — `look` always errors |
-| `constTrue`  | `is_constant_true`'s fast path: `matches!(.., Ok(Value::Bool(true)))` (eliminate_true_filters.rs:52-57); the slow path re-runs it on `substitute_params`' tree (`substP`; `constTrue_slow`, parameters modelled as marked variable leaves) |
 -/
 namespace Falkor.Opt
 
@@ -36,6 +28,7 @@ def evalG (look : Var → Except Err Val) : Expr → Except Err Val
   | .sub a b => do let x ← evalG look a; let y ← evalG look b; subV x y
   | .div a b => do let x ← evalG look a; let y ← evalG look b; divV x y
   | .and a b => andStep (evalG look a) (fun _ => evalG look b)
+  | .or a b => orStep (evalG look a) (fun _ => evalG look b)
   | .pow a b => do let x ← evalG look a; let y ← evalG look b; powV x y
 
 /-- The runtime evaluator is `evalG` reading the row. -/
@@ -44,7 +37,7 @@ theorem eval_eq_evalG (r : Row) (e : Expr) : eval r e = evalG (fun v => .ok (r.g
   | lit => rfl
   | var => rfl
   | eq a b iha ihb | neq a b iha ihb | lt a b iha ihb | gt a b iha ihb
-  | sub a b iha ihb | div a b iha ihb | and a b iha ihb | pow a b iha ihb =>
+  | sub a b iha ihb | div a b iha ihb | and a b iha ihb | or a b iha ihb | pow a b iha ihb =>
     simp only [eval, evalG, iha, ihb]
 
 /-- The plan-time constant evaluator: no row, every variable is an error. -/
@@ -93,6 +86,27 @@ theorem constEval_sound (look : Var → Except Err Val) :
         | ok y => rw [hb] at h; rw [ihb y hb]; exact h
       | int => exact h
       | str => exact h
+  | or a b iha ihb =>
+    intro v h
+    simp only [constEval, evalG] at h ⊢
+    unfold orStep at h ⊢
+    cases ha : evalG (fun _ => .error .notFound) a with
+    | error e => rw [ha] at h; cases h
+    | ok x =>
+      rw [ha] at h
+      rw [iha x ha]
+      cases x with
+      | bool bx =>
+        cases bx with
+        | true => exact h
+        | false =>
+          exact ihb v h
+      | null =>
+        cases hb : evalG (fun _ => .error .notFound) b with
+        | error e => rw [hb] at h; cases h
+        | ok y => rw [hb] at h; rw [ihb y hb]; exact h
+      | int => exact h
+      | str => exact h
 
 /-- Runtime form: a constant-true expression is `true` on every row. -/
 theorem constEval_rows (c : Expr) (v : Val) (h : constEval c = .ok v) (r : Row) :
@@ -112,14 +126,14 @@ theorem constTrue_eval (c : Expr) (h : constTrue c = true) (r : Row) :
   · rename_i heq; exact constEval_rows c _ heq r
   · cases h
 
-/-- **`eliminate_true_filters`, whole filter** (eliminate_true_filters.rs:111-115):
+/-- **`eliminate_true_filters`, whole filter** (eliminate_true_filters.rs):
 removing a `Filter` whose predicate `is_constant_true` keeps every row —
 `eliminate_whole_filter` with `hconst` discharged. -/
 theorem constTrue_filter (c : Expr) (xs : List Row) (h : constTrue c = true) :
     filterRows c xs = .ok xs :=
   eliminate_whole_filter c xs (constTrue_eval c h)
 
-/-- **`eliminate_true_filters`, AND conjuncts** (eliminate_true_filters.rs:118-143):
+/-- **`eliminate_true_filters`, AND conjuncts** (eliminate_true_filters.rs):
 dropping the conjuncts `is_constant_true` accepts leaves the AND loop's result
 unchanged on every row — `andLoop_drop_true` with `htrue` discharged. -/
 theorem andLoop_drop_constTrue (r : Row) (cs : List Expr) (n : Bool) :
@@ -145,7 +159,7 @@ theorem pow_true_type_error (x : Var) (r : Row) :
 in `evX`). `substP` is `substitute_params`: it replaces the parameters present in `ps` by
 literals and leaves a missing one as the (erroring) leaf. -/
 
-/-- `substitute_params` (eliminate_true_filters.rs:83-98). -/
+/-- `substitute_params` (eliminate_true_filters.rs). -/
 def substP (pv : Var → Option String) (ps : List (String × Val)) : Expr → Expr
   | .lit v => .lit v
   | .var v =>
@@ -162,6 +176,7 @@ def substP (pv : Var → Option String) (ps : List (String × Val)) : Expr → E
   | .sub a b => .sub (substP pv ps a) (substP pv ps b)
   | .div a b => .div (substP pv ps a) (substP pv ps b)
   | .and a b => .and (substP pv ps a) (substP pv ps b)
+  | .or a b => .or (substP pv ps a) (substP pv ps b)
   | .pow a b => .pow (substP pv ps a) (substP pv ps b)
 
 /-- The runtime lookup of a row with parameters: a parameter reads `ps` (missing: error),
@@ -193,7 +208,7 @@ theorem substP_evalG (pv : Var → Option String) (ps : List (String × Val))
       | none => simp [substP, hp, hl]
       | some val => simp [substP, hp, hl, evalG, h v n val hp hl]
   | eq a b iha ihb | neq a b iha ihb | lt a b iha ihb | gt a b iha ihb
-  | sub a b iha ihb | div a b iha ihb | and a b iha ihb | pow a b iha ihb =>
+  | sub a b iha ihb | div a b iha ihb | and a b iha ihb | or a b iha ihb | pow a b iha ihb =>
     simp only [substP, evalG, iha, ihb]
 
 /-- **`is_constant_true`, slow path**: if the constant evaluator accepts the

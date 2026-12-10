@@ -33,6 +33,7 @@ use graph::{
     graph::graph::Plan,
     planner::IR,
     runtime::runtime::{GetVariables, QueryGraph, Runtime},
+    thread_id::is_main_thread,
     threadpool::spawn,
 };
 use orx_tree::{Bfs, Collection, NodeRef};
@@ -58,6 +59,13 @@ fn record_mut(
     // caller (MULTI / replication stream, on the main thread) reaches the same check but
     // returns early from it, because the main thread holds the GIL implicitly and there
     // is no window to re-check.
+    //
+    // A concurrent writer (`QuerySession::allow_concurrent_write`) only on the main thread.
+    // One is refused at its publish when another writer published first, and must then run
+    // again, as `execute_query_write` does; RECORD runs once, with its trace. On the main
+    // thread nothing else can publish before it does, so it is never refused, and it need not
+    // wait for the reads running on the graph. In the background it keeps the write lock from
+    // its first `Commit` and finds a stale version there instead.
     let session = QuerySession::begin(graph);
     let Plan {
         plan, parameters, ..
@@ -70,6 +78,15 @@ fn record_mut(
             IR::Commit | IR::CreateIndex { .. } | IR::DropIndex { .. }
         )
     });
+    // Index DDL changes the indexes every version shares, so it always takes the lock.
+    if is_write
+        && is_main_thread()
+        && !plan
+            .iter()
+            .any(|n| matches!(n, IR::CreateIndex { .. } | IR::DropIndex { .. }))
+    {
+        session.allow_concurrent_write();
+    }
     // Writes build a private version instead of mutating the published one in
     // place (checked against the published graph when the query escalates);
     // reads run on the committed snapshot.
@@ -98,7 +115,22 @@ fn record_mut(
         // or how a failed one is undone.
         match &outcome {
             Err(_) => abandon_write(&session, &runtime),
-            Ok(result) => finish_write(&session, ctx, key_name, &runtime, &result.stats),
+            Ok(result) => {
+                // Refused because no key holds the graph any more: undone like a
+                // failed write. Every operator succeeded, so the trace alone would
+                // read as a committed write; end it with `GRAPH.QUERY`'s error on
+                // the root, as when the same refusal comes at escalation (the
+                // write is then an `Err` outcome whose error the root records).
+                if let Err(abort) = finish_write(&session, ctx, key_name, &runtime, &result.stats) {
+                    abandon_write(&session, &runtime);
+                    if let Some(root) = plan.root().indices::<Bfs>().next() {
+                        runtime
+                            .record
+                            .borrow_mut()
+                            .push((root, Err(abort.to_string())));
+                    }
+                }
+            }
         }
     }
     let ids = plan.root().indices::<Bfs>().collect::<Vec<_>>();
@@ -180,7 +212,7 @@ pub fn graph_record(
     // C ends the query at its first NUL byte; see `up_to_nul`.
     let query = up_to_nul(args.next_str()?);
 
-    let key = ctx.open_key_writable(&key_str);
+    let key = ctx.open_key_writable(&key_str)?;
 
     // `key_name` is the key the graph lives at, not C's name for it — see `graph_query`.
     // An existing graph is at the key the command named; one created here lands at the
@@ -197,7 +229,7 @@ pub fn graph_record(
             &name,
         )));
         // Stored under C's key, as GRAPH.QUERY does — see `c_graph_key`.
-        let create_key = ctx.open_key_writable(&c_graph_key(ctx, &key_str));
+        let create_key = ctx.open_key_writable(&c_graph_key(ctx, &key_str))?;
         create_key
             .set_value(&GRAPH_TYPE, graph.clone())
             .map_err(wrong_type_compat)?;

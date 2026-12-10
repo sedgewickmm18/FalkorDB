@@ -28,14 +28,16 @@
 use crate::parser::ast::{
     Alias, AllShortestPaths, BoundQueryIR, ExprIR, QueryExpr, QueryGraph, QueryIR, QueryNode,
     QueryPath, QueryRelationship, RawQueryIR, ReduceVars, RegexFn, RegexFnKind, SetItem,
-    SupportAggregation, Variable,
+    SupportAggregation, VarKey, Variable,
 };
 use crate::runtime::functions::{FnArguments, FnType, Type};
 use crate::runtime::orderset::OrderSet;
 use crate::runtime::value::{Value, ValueTypeOf};
 use crate::tree;
+use arcstr::ArcStr;
 use orx_tree::{Dfs, Dyn, DynNode, DynTree, NodeRef};
 use std::collections::{HashMap, HashSet};
+use std::mem::discriminant;
 use std::sync::Arc;
 
 /// The variables of one scope.
@@ -45,28 +47,28 @@ use std::sync::Arc;
 /// pattern entities, which no name can reach, in a list of their own.
 #[derive(Clone, Default)]
 struct Scope {
-    named: HashMap<Arc<String>, Variable>,
+    named: HashMap<ArcStr, Variable>,
     unnamed: Vec<Variable>,
 }
 
 impl Scope {
     fn get(
         &self,
-        name: &Arc<String>,
+        name: &ArcStr,
     ) -> Option<&Variable> {
         self.named.get(name)
     }
 
     fn contains_key(
         &self,
-        name: &Arc<String>,
+        name: &ArcStr,
     ) -> bool {
         self.named.contains_key(name)
     }
 
     fn insert(
         &mut self,
-        name: Arc<String>,
+        name: ArcStr,
         var: Variable,
     ) -> Option<Variable> {
         self.named.insert(name, var)
@@ -74,7 +76,7 @@ impl Scope {
 
     fn remove(
         &mut self,
-        name: &Arc<String>,
+        name: &ArcStr,
     ) -> Option<Variable> {
         self.named.remove(name)
     }
@@ -99,12 +101,12 @@ impl Scope {
     }
 
     /// The named variables in scope.
-    fn iter(&self) -> impl Iterator<Item = (&Arc<String>, &Variable)> {
+    fn iter(&self) -> impl Iterator<Item = (&ArcStr, &Variable)> {
         self.named.iter()
     }
 
     /// The names in scope; unnamed variables have none.
-    fn keys(&self) -> impl Iterator<Item = &Arc<String>> {
+    fn keys(&self) -> impl Iterator<Item = &ArcStr> {
         self.named.keys()
     }
 
@@ -125,7 +127,7 @@ impl Scope {
     /// Keeps the named variables `keep` accepts; unnamed ones always stay.
     fn retain(
         &mut self,
-        keep: impl FnMut(&Arc<String>, &mut Variable) -> bool,
+        keep: impl FnMut(&ArcStr, &mut Variable) -> bool,
     ) {
         self.named.retain(keep);
     }
@@ -141,19 +143,23 @@ pub struct Binder {
     /// Whether to look up variables in parent scope
     use_parent_scope: bool,
     /// Variables copied from parent scope to current scope
-    parent_to_child_scope: HashMap<Arc<String>, Variable>,
+    parent_to_child_scope: HashMap<ArcStr, Variable>,
     /// Track which variables need to be copied from parent
-    copy_from_parent: HashMap<Arc<String>, (Variable, Variable)>,
+    copy_from_parent: HashMap<ArcStr, (Variable, Variable)>,
     /// Accumulated labels for each node variable across all MATCH clauses.
     /// When `MATCH (n:N) ... MATCH (n:O)` is encountered, this maps
-    /// n's (scope_id, variable ID) → {N, O} so the planner can create a single
+    /// n's `VarKey` → {N, O} so the planner can create a single
     /// NodeByLabelScan with the full label set.
-    node_labels: HashMap<(u32, u32), OrderSet<Arc<String>>>,
+    node_labels: HashMap<VarKey, OrderSet<ArcStr>>,
     /// Variables bound from variable-length relationship patterns (e.g. `[r*]`).
     /// These are typed as `Type::Path` but represent a list of edges, so
     /// property access like `r.prop` is allowed (per-edge predicate)
     /// whereas it is rejected on named-path Path variables.
-    varlen_rel_var_ids: std::collections::HashSet<(u32, u32)>,
+    varlen_rel_var_ids: std::collections::HashSet<VarKey>,
+    /// Named relationships that a MATCH pattern bound, by `VarKey`. A
+    /// later MATCH must not name one again (as C rejects): the repeat would
+    /// not join on the bound edge but bind a second, unrelated one.
+    match_rel_vars: std::collections::HashSet<VarKey>,
     /// Scope tables no longer on `env_stack`: the scopes of a CALL body,
     /// popped when the body closes, and those of UNION branches, each bound
     /// by its own binder. The planner mints fresh variables at
@@ -172,6 +178,7 @@ impl Default for Binder {
             copy_from_parent: HashMap::new(),
             node_labels: HashMap::new(),
             varlen_rel_var_ids: std::collections::HashSet::new(),
+            match_rel_vars: std::collections::HashSet::new(),
             retired_scope_vars: vec![],
         }
     }
@@ -251,27 +258,26 @@ impl Binder {
     /// are merged into the node's own labels instead of replacing them, so
     /// clause-local optional labels are preserved.
     fn update_graph_labels(
-        graph: &mut QueryGraph<Arc<String>, Arc<String>, Variable>,
-        node_labels: &HashMap<(u32, u32), OrderSet<Arc<String>>>,
+        graph: &mut QueryGraph<ArcStr, ArcStr, Variable>,
+        node_labels: &HashMap<VarKey, OrderSet<ArcStr>>,
         union: bool,
     ) {
-        let merged_labels = |own: &OrderSet<Arc<String>>,
-                             accumulated: &OrderSet<Arc<String>>|
-         -> OrderSet<Arc<String>> {
-            if union {
-                let mut merged = own.clone();
-                for l in accumulated.iter() {
-                    if !merged.contains(l) {
-                        merged.insert(l.clone());
+        let merged_labels =
+            |own: &OrderSet<ArcStr>, accumulated: &OrderSet<ArcStr>| -> OrderSet<ArcStr> {
+                if union {
+                    let mut merged = own.clone();
+                    for l in accumulated.iter() {
+                        if !merged.contains(l) {
+                            merged.insert(l.clone());
+                        }
                     }
+                    merged
+                } else {
+                    accumulated.clone()
                 }
-                merged
-            } else {
-                accumulated.clone()
-            }
-        };
+            };
         for node in graph.nodes_mut() {
-            let key = (node.alias.scope_id, node.alias.id);
+            let key = node.alias.key();
             if let Some(labels) = node_labels.get(&key) {
                 let new_labels = merged_labels(&node.labels, labels);
                 if node.labels != new_labels {
@@ -284,8 +290,8 @@ impl Binder {
             }
         }
         for rel in graph.relationships_mut() {
-            let from_key = (rel.from.alias.scope_id, rel.from.alias.id);
-            let to_key = (rel.to.alias.scope_id, rel.to.alias.id);
+            let from_key = rel.from.alias.key();
+            let to_key = rel.to.alias.key();
             let from_new = node_labels
                 .get(&from_key)
                 .map(|l| merged_labels(&rel.from.labels, l));
@@ -351,7 +357,6 @@ impl Binder {
         self.parent_to_child_scope.clear();
     }
 
-    #[allow(clippy::too_many_lines)]
     fn bind_ir(
         &mut self,
         ir: RawQueryIR,
@@ -433,11 +438,27 @@ impl Binder {
                 } else {
                     None
                 };
-                let pattern_result = self.bind_graph(&pattern, false);
+                for rel in pattern.relationships() {
+                    if let Some(name) = rel.alias.name()
+                        && let Some(var) = self.current_env().get(name)
+                        && self.match_rel_vars.contains(&var.key())
+                    {
+                        return Err(format!(
+                            "Cannot use the same relationship variable '{}' for multiple patterns.",
+                            rel.alias
+                        ));
+                    }
+                }
+                let pattern_result = self.bind_graph(&pattern, false, true);
                 if let Some(saved) = saved_labels {
                     self.node_labels = saved;
                 }
                 let pattern = pattern_result?;
+                for rel in pattern.relationships() {
+                    if !rel.alias.is_unnamed() {
+                        self.match_rel_vars.insert(rel.alias.key());
+                    }
+                }
                 let filter = filter.map(|expr| self.bind_expr(&expr)).transpose()?;
                 if let Some(ref f) = filter
                     && !Self::expr_may_return_boolean(f.root())
@@ -473,7 +494,7 @@ impl Binder {
                 for node in pattern.nodes() {
                     self.bind_expr(&node.attrs)?;
                     if let Some(existing) = self.lookup_alias(&node.alias) {
-                        let key = (existing.scope_id, existing.id);
+                        let key = existing.key();
                         if let Some(existing_labels) = self.node_labels.get(&key) {
                             for label in node.labels.iter() {
                                 if !existing_labels.contains(label) {
@@ -497,7 +518,7 @@ impl Binder {
                     }
                     for endpoint in [&relationship.from, &relationship.to] {
                         if let Some(existing) = self.lookup_alias(&endpoint.alias) {
-                            let key = (existing.scope_id, existing.id);
+                            let key = existing.key();
                             if let Some(existing_labels) = self.node_labels.get(&key) {
                                 for label in endpoint.labels.iter() {
                                     if !existing_labels.contains(label) {
@@ -512,7 +533,7 @@ impl Binder {
                     }
                 }
 
-                let pattern = self.bind_graph(&pattern, false)?;
+                let pattern = self.bind_graph(&pattern, false, false)?;
                 let on_create = self.bind_set_items(on_create)?;
                 let on_match = self.bind_set_items(on_match)?;
                 Ok(QueryIR::Merge {
@@ -522,8 +543,16 @@ impl Binder {
                 })
             }
             QueryIR::Create(pattern) => {
-                let bound = self.bind_graph_create(&pattern)?;
-                Ok(QueryIR::Create(bound))
+                // Labels written in CREATE are labels to create, not
+                // constraints: on a bound node they must not tighten the
+                // MATCH that bound it (a new node cannot be referenced by a
+                // later MATCH without a WITH in between).  Nodes the CREATE
+                // itself introduces keep their labels, so a following MERGE
+                // can still reject new labels on them (VariableAlreadyBound).
+                let bound = self.with_node_labels_rolled_back(true, |binder| {
+                    binder.bind_graph_create(&pattern)
+                });
+                Ok(QueryIR::Create(bound?))
             }
             QueryIR::CreateIndex {
                 label,
@@ -742,7 +771,7 @@ impl Binder {
                             Type::Any,
                             self.env_stack.len() as u32 - 1,
                         );
-                        let hidden_name = Arc::new(format!("_hidden_{}_{name}", var.id));
+                        let hidden_name = ArcStr::from(format!("_hidden_{}_{name}", var.id));
                         self.current_env_mut().insert(hidden_name, var.clone());
                         bound_vars.push(var);
                         bound_aliases.push(None);
@@ -797,7 +826,7 @@ impl Binder {
                         self.current_env_mut().push_unnamed(v);
                         continue;
                     }
-                    let key = Arc::new(format!("_foreach_{}_{}", scope_id, v.id));
+                    let key = ArcStr::from(format!("_foreach_{}_{}", scope_id, v.id));
                     self.current_env_mut().insert(key, v);
                 }
                 Ok(QueryIR::ForEach {
@@ -827,15 +856,34 @@ impl Binder {
         // 2b. Apply node labels to the inner body NOW, before the inner
         // scopes are popped.  This prevents scope_id reuse in the outer
         // query from overwriting the inner body's label entries.
-        self.update_all_node_labels(&mut bound_body);
+        //
+        // A UNION body is the exception: each branch is bound by its own binder
+        // (scope ids restart at 0) and was labelled from that binder's own
+        // `node_labels` already. Applying this binder's labels on top would
+        // match the branch's inner `VarKey`s against the OUTER
+        // query's entries and relabel a branch node that imports nothing —
+        // `MATCH (a:N) CALL { RETURN 0 AS x UNION CREATE (:New) RETURN 1 AS x }`
+        // created the node as `:N`.
+        if !matches!(bound_body, QueryIR::Union { .. }) {
+            self.update_all_node_labels(&mut bound_body);
+        }
 
-        // 2c. Remove inner-scope entries from node_labels so that a
-        // subsequent CALL body (which reuses the same scope_id range)
-        // doesn't inherit stale labels from this body.
+        // 2c. Remove inner-scope entries from node_labels so that a later
+        // scope with one of these ids (one the outer query's later WITH or
+        // RETURN opens, or a later CALL body) doesn't inherit stale labels
+        // from this body.
         let inner_scope_ids: Vec<u32> =
             (saved_env_stack_len as u32..self.env_stack.len() as u32).collect();
         self.node_labels
-            .retain(|&(scope_id, _), _| !inner_scope_ids.contains(&scope_id));
+            .retain(|key, _| !inner_scope_ids.contains(&key.scope_id));
+        // Likewise the relationships the body's MATCH clauses bound: a later
+        // scope with the same id must not see them as already matched.
+        self.match_rel_vars
+            .retain(|key| !inner_scope_ids.contains(&key.scope_id));
+        // And the body's variable-length relationships: a named path that
+        // later gets the same `VarKey` must still reject `p.prop`.
+        self.varlen_rel_var_ids
+            .retain(|key| !inner_scope_ids.contains(&key.scope_id));
 
         // 3. Capture subquery output, restore outer scope
         let subquery_env = self.current_env().clone();
@@ -1005,6 +1053,7 @@ impl Binder {
                         copy_from_parent: HashMap::new(),
                         node_labels: HashMap::new(),
                         varlen_rel_var_ids: std::collections::HashSet::new(),
+                        match_rel_vars: std::collections::HashSet::new(),
                         retired_scope_vars: vec![],
                     };
 
@@ -1082,20 +1131,16 @@ impl Binder {
     /// Also carries forward `node_labels` for Node-typed imports.
     fn build_import_projections(
         &mut self,
-        imported: &HashMap<Arc<String>, Variable>,
+        imported: &HashMap<ArcStr, Variable>,
     ) -> Vec<(Variable, QueryExpr<Variable>)> {
         let mut projections = Vec::with_capacity(imported.len());
         for (name, outer_var) in imported {
             let inner_var = self.project_name(name, outer_var.ty.clone());
             // Carry forward node_labels for Node-typed imports
             if outer_var.ty == Type::Node
-                && let Some(labels) = self
-                    .node_labels
-                    .get(&(outer_var.scope_id, outer_var.id))
-                    .cloned()
+                && let Some(labels) = self.node_labels.get(&outer_var.key()).cloned()
             {
-                self.node_labels
-                    .insert((inner_var.scope_id, inner_var.id), labels);
+                self.node_labels.insert(inner_var.key(), labels);
             }
             let outer_expr = Arc::new(DynTree::new(ExprIR::Variable(outer_var.clone())));
             projections.push((inner_var, outer_expr));
@@ -1108,7 +1153,7 @@ impl Binder {
         &self,
         with: &RawQueryIR,
         outer_env: &Scope,
-    ) -> Result<HashMap<Arc<String>, Variable>, String> {
+    ) -> Result<HashMap<ArcStr, Variable>, String> {
         let import_error =
             "WITH imports in CALL {} must consist of only simple references to outside variables";
         if let QueryIR::With {
@@ -1165,11 +1210,11 @@ impl Binder {
         kind: ProjectionKind,
         distinct: bool,
         all: bool,
-        exprs: &[(Arc<String>, QueryExpr<Arc<String>>)],
-        orderby: &[(QueryExpr<Arc<String>>, bool)],
-        skip: Option<QueryExpr<Arc<String>>>,
-        limit: Option<QueryExpr<Arc<String>>>,
-        filter: Option<QueryExpr<Arc<String>>>,
+        exprs: &[(ArcStr, QueryExpr<ArcStr>)],
+        orderby: &[(QueryExpr<ArcStr>, bool)],
+        skip: Option<QueryExpr<ArcStr>>,
+        limit: Option<QueryExpr<ArcStr>>,
+        filter: Option<QueryExpr<ArcStr>>,
         write: bool,
     ) -> Result<QueryIR<Variable>, String> {
         let bound_exprs = exprs
@@ -1187,7 +1232,7 @@ impl Binder {
         if all {
             // Collect the names of explicitly provided projections so we can
             // skip duplicates when expanding *.
-            let explicit_names: HashSet<Arc<String>> =
+            let explicit_names: HashSet<ArcStr> =
                 bound_exprs.iter().map(|(name, _)| name.clone()).collect();
 
             let env_copy = self
@@ -1209,10 +1254,9 @@ impl Binder {
                 let bound_var = self.project_name(&name, var.ty.clone());
                 // Carry forward labels for projected node variables.
                 if var.ty == Type::Node
-                    && let Some(labels) = self.node_labels.get(&(var.scope_id, var.id)).cloned()
+                    && let Some(labels) = self.node_labels.get(&var.key()).cloned()
                 {
-                    self.node_labels
-                        .insert((bound_var.scope_id, bound_var.id), labels);
+                    self.node_labels.insert(bound_var.key(), labels);
                 }
                 let expr = Arc::new(DynTree::new(ExprIR::Variable(var)));
                 projected.push((bound_var, expr));
@@ -1220,7 +1264,7 @@ impl Binder {
             projected.sort_by(|(name_a, _), (name_b, _)| name_a.name().cmp(&name_b.name()));
 
             // Now add the explicit projections after the star-expanded ones
-            let mut seen_aliases: HashSet<Arc<String>> = projected
+            let mut seen_aliases: HashSet<ArcStr> = projected
                 .iter()
                 .filter_map(|(v, _)| v.name().cloned())
                 .collect();
@@ -1236,13 +1280,9 @@ impl Binder {
                         .insert(var_name.name().unwrap().clone(), bound_var.clone());
                     // Carry forward node_labels for projected node variables.
                     if var_name.ty == Type::Node
-                        && let Some(labels) = self
-                            .node_labels
-                            .get(&(var_name.scope_id, var_name.id))
-                            .cloned()
+                        && let Some(labels) = self.node_labels.get(&var_name.key()).cloned()
                     {
-                        self.node_labels
-                            .insert((bound_var.scope_id, bound_var.id), labels);
+                        self.node_labels.insert(bound_var.key(), labels);
                     }
                 }
                 projected.push((bound_var, expr));
@@ -1263,13 +1303,9 @@ impl Binder {
                         .insert(var_name.name().unwrap().clone(), bound_var.clone());
                     // Carry forward node_labels for projected node variables.
                     if var_name.ty == Type::Node
-                        && let Some(labels) = self
-                            .node_labels
-                            .get(&(var_name.scope_id, var_name.id))
-                            .cloned()
+                        && let Some(labels) = self.node_labels.get(&var_name.key()).cloned()
                     {
-                        self.node_labels
-                            .insert((bound_var.scope_id, bound_var.id), labels);
+                        self.node_labels.insert(bound_var.key(), labels);
                     }
                 }
                 projected.push((bound_var, expr));
@@ -1279,7 +1315,7 @@ impl Binder {
         // Collect variable names used in non-aggregation (group-by) projected
         // expressions.  These variables are allowed in ORDER BY even in an
         // aggregation scope because they form the grouping keys.
-        let groupby_var_names: HashSet<Arc<String>> = projected
+        let groupby_var_names: HashSet<ArcStr> = projected
             .iter()
             .filter(|(_, e)| !e.is_aggregation())
             .flat_map(|(_, e)| {
@@ -1347,8 +1383,7 @@ impl Binder {
 
         // Save env keys before binding filter/orderby/skip/limit so we can
         // remove variables that were only added by those clauses.
-        let env_keys_before_filter: HashSet<Arc<String>> =
-            self.current_env().keys().cloned().collect();
+        let env_keys_before_filter: HashSet<ArcStr> = self.current_env().keys().cloned().collect();
 
         let skip = skip.map(|expr| self.bind_expr(&expr)).transpose()?;
         let limit = limit.map(|expr| self.bind_expr(&expr)).transpose()?;
@@ -1362,7 +1397,7 @@ impl Binder {
         // Remove from current env any variables added only by filter/orderby/skip/limit.
         // These should be available for the WHERE evaluation at runtime (kept in
         // copy_from_parent) but not visible to subsequent clauses (RETURN *).
-        let filter_only_keys: Vec<Arc<String>> = self
+        let filter_only_keys: Vec<ArcStr> = self
             .copy_from_parent
             .keys()
             .filter(|name| !env_keys_before_filter.contains(*name))
@@ -1409,8 +1444,8 @@ impl Binder {
     /// numeric `Variable` IDs and checking that every referenced name is in
     /// scope.
     ///
-    /// The function walks the pattern in two groups (nodes, then
-    /// relationships).  For each entity it:
+    /// The function first defines every named relationship alias, then walks
+    /// the nodes and the relationships.  For each entity it:
     ///   1. Defines the alias in the current scope via `define_name_in_scope`.
     ///   2. Binds the inline property expression (`attrs`).
     ///
@@ -1430,12 +1465,24 @@ impl Binder {
     ///   - `false` (MATCH / MERGE) — an alias may shadow an outer-scope
     ///     definition (e.g. `MATCH (n) MATCH (n)` re-uses `n`).
     ///   - `true`  — redeclaration is an error.
+    ///
+    /// `merged_occurrences` says the parser folded every occurrence of a
+    /// repeated node alias into its `nodes()` entry (MATCH and pattern
+    /// predicates, see `Parser::add_pattern_node`). Then that entry's attrs
+    /// are every predicate on the node, and a relationship endpoint that
+    /// repeats the alias with attrs of its own shares that map instead of
+    /// carrying only its own entries: the planner lowers only the endpoints'
+    /// maps for a node that has relationships, so an entry written on another
+    /// occurrence would otherwise never be checked. CREATE, MERGE and pattern
+    /// comprehensions keep the first occurrence only, so their endpoints keep
+    /// their own maps.
     fn bind_graph(
         &mut self,
-        graph: &QueryGraph<Arc<String>, Arc<String>, Arc<String>>,
+        graph: &QueryGraph<ArcStr, ArcStr, ArcStr>,
         is_create: bool,
-    ) -> Result<QueryGraph<Arc<String>, Arc<String>, Variable>, String> {
-        let mut bound: QueryGraph<Arc<String>, Arc<String>, Variable> = QueryGraph::default();
+        merged_occurrences: bool,
+    ) -> Result<QueryGraph<ArcStr, ArcStr, Variable>, String> {
+        let mut bound: QueryGraph<ArcStr, ArcStr, Variable> = QueryGraph::default();
 
         // Pre-register path variables in scope so they can be resolved
         // when binding node/relationship inline properties below.
@@ -1444,6 +1491,24 @@ impl Binder {
         for raw_path in graph.paths() {
             self.define_alias_in_scope(&raw_path.var, Type::Path, true)?;
             named_path_names.insert(raw_path.var.clone());
+        }
+
+        // Define the named relationship aliases before binding any node attrs.
+        // The parts of one MATCH clause are one pattern, so in
+        // `MATCH (a)-[r]->(b), (c {v: id(r)})` the node `c` is bound here
+        // together with `r`, and must see it as it sees `a`. The planner
+        // checks such attrs once every variable they read is bound. Nodes
+        // are still defined one by one, so a node's attrs cannot read a node
+        // that only appears later in the pattern.
+        for relationship in graph.relationships() {
+            if relationship.alias.name().is_some() {
+                let ty = if relationship.min_hops.is_some() {
+                    Type::Path
+                } else {
+                    Type::Relationship
+                };
+                self.define_alias_in_scope(&relationship.alias, ty, !is_create)?;
+            }
         }
 
         // Bind all nodes in the graph, merging duplicates by alias.
@@ -1458,10 +1523,7 @@ impl Binder {
             let attrs = self.bind_expr(&node.attrs)?;
 
             // Accumulate labels across MATCH clauses for this node variable.
-            let labels = self
-                .node_labels
-                .entry((alias.scope_id, alias.id))
-                .or_default();
+            let labels = self.node_labels.entry(alias.key()).or_default();
             labels.extend(node.labels.iter().cloned());
             let all_labels = labels.clone();
 
@@ -1487,7 +1549,7 @@ impl Binder {
                 !is_create,
             )?;
             if relationship.min_hops.is_some() {
-                self.varlen_rel_var_ids.insert((alias.scope_id, alias.id));
+                self.varlen_rel_var_ids.insert(alias.key());
             }
             let attrs = self.bind_expr(&relationship.attrs)?;
 
@@ -1509,7 +1571,11 @@ impl Binder {
                     .any(|l| !bound_node.labels.contains(l));
                 let has_extra_attrs = relationship.from.attrs.root().num_children() > 0;
                 if has_extra_labels || has_extra_attrs {
-                    let from_attrs = self.bind_expr(&relationship.from.attrs)?;
+                    let from_attrs = if merged_occurrences {
+                        bound_node.attrs.clone()
+                    } else {
+                        self.bind_expr(&relationship.from.attrs)?
+                    };
                     let mut merged_labels = bound_node.labels.clone();
                     for l in relationship.from.labels.iter() {
                         if !merged_labels.contains(l) {
@@ -1521,7 +1587,7 @@ impl Binder {
                     // later overwrite this enriched endpoint with the stale
                     // accumulation and drop the extra labels.
                     self.node_labels
-                        .entry((bound_node.alias.scope_id, bound_node.alias.id))
+                        .entry(bound_node.alias.key())
                         .or_default()
                         .extend(merged_labels.iter().cloned());
                     Arc::new(QueryNode::new(
@@ -1536,10 +1602,7 @@ impl Binder {
                 let from_alias =
                     self.define_alias_in_scope(&relationship.from.alias, Type::Node, !is_create)?;
                 let from_attrs = self.bind_expr(&relationship.from.attrs)?;
-                let labels = self
-                    .node_labels
-                    .entry((from_alias.scope_id, from_alias.id))
-                    .or_default();
+                let labels = self.node_labels.entry(from_alias.key()).or_default();
                 labels.extend(relationship.from.labels.iter().cloned());
                 let all_labels = labels.clone();
                 let bound_node = Arc::new(QueryNode::new(from_alias, all_labels, from_attrs));
@@ -1560,7 +1623,11 @@ impl Binder {
                     .any(|l| !bound_node.labels.contains(l));
                 let has_extra_attrs = relationship.to.attrs.root().num_children() > 0;
                 if has_extra_labels || has_extra_attrs {
-                    let to_attrs = self.bind_expr(&relationship.to.attrs)?;
+                    let to_attrs = if merged_occurrences {
+                        bound_node.attrs.clone()
+                    } else {
+                        self.bind_expr(&relationship.to.attrs)?
+                    };
                     let mut merged_labels = bound_node.labels.clone();
                     for l in relationship.to.labels.iter() {
                         if !merged_labels.contains(l) {
@@ -1570,7 +1637,7 @@ impl Binder {
                     // See the 'from' endpoint above: keep the accumulated set
                     // in sync so the labels survive `update_graph_labels`.
                     self.node_labels
-                        .entry((bound_node.alias.scope_id, bound_node.alias.id))
+                        .entry(bound_node.alias.key())
                         .or_default()
                         .extend(merged_labels.iter().cloned());
                     Arc::new(QueryNode::new(
@@ -1585,10 +1652,7 @@ impl Binder {
                 let to_alias =
                     self.define_alias_in_scope(&relationship.to.alias, Type::Node, !is_create)?;
                 let to_attrs = self.bind_expr(&relationship.to.attrs)?;
-                let labels = self
-                    .node_labels
-                    .entry((to_alias.scope_id, to_alias.id))
-                    .or_default();
+                let labels = self.node_labels.entry(to_alias.key()).or_default();
                 labels.extend(relationship.to.labels.iter().cloned());
                 let all_labels = labels.clone();
                 let bound_node = Arc::new(QueryNode::new(to_alias, all_labels, to_attrs));
@@ -1649,10 +1713,35 @@ impl Binder {
         Ok(bound)
     }
 
+    /// Runs `bind`, then puts `node_labels` back as it was before the call, so
+    /// the labels it wrote constrain only what it bound and not the MATCH that
+    /// bound a shared node. With `keep_new`, entries `bind` introduced for
+    /// nodes it declared itself are kept; entries for a node already in scope
+    /// (bound by a MATCH or OPTIONAL MATCH, even one with no entry) and
+    /// entries that already existed are always restored.
+    fn with_node_labels_rolled_back<T>(
+        &mut self,
+        keep_new: bool,
+        bind: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let mut saved = self.node_labels.clone();
+        let in_scope: HashSet<VarKey> = self.current_env().values().map(Variable::key).collect();
+        let result = bind(self);
+        if keep_new {
+            for (key, labels) in self.node_labels.drain() {
+                if !in_scope.contains(&key) {
+                    saved.entry(key).or_insert(labels);
+                }
+            }
+        }
+        self.node_labels = saved;
+        result
+    }
+
     fn bind_graph_create(
         &mut self,
-        pattern: &QueryGraph<Arc<String>, Arc<String>, Arc<String>>,
-    ) -> Result<QueryGraph<Arc<String>, Arc<String>, Variable>, String> {
+        pattern: &QueryGraph<ArcStr, ArcStr, ArcStr>,
+    ) -> Result<QueryGraph<ArcStr, ArcStr, Variable>, String> {
         // For CREATE clause validation: we need to detect when a variable is declared
         // multiple times OR when it shadows a previous declaration.
         //
@@ -1766,7 +1855,7 @@ impl Binder {
         }
 
         // Bind the pattern - allow reuse since we've already validated
-        self.bind_graph(pattern, false)
+        self.bind_graph(pattern, false, false)
     }
 
     /// Checks whether an entity's unbound inline attrs contain a property
@@ -1776,14 +1865,18 @@ impl Binder {
     ///   CREATE (a:L {v: a.v})  → Attempted to access undefined attribute
     fn check_unbound_self_referential(
         entity_alias: &Alias,
-        attrs: &QueryExpr<Arc<String>>,
+        attrs: &QueryExpr<ArcStr>,
     ) -> Result<(), String> {
         let Alias::Named(entity_alias) = entity_alias else {
             return Ok(());
         };
         for idx in attrs.root().indices::<Dfs>() {
-            if let ExprIR::Property(_) = attrs.node(idx).data()
-                && let ExprIR::Variable(var_name) = attrs.node(idx).child(0).data()
+            // `Property` is a leaf (no operand) when it is a map-projection
+            // selector such as the `.a` of `x {.a}`, so the operand is optional.
+            let node = attrs.node(idx);
+            if let ExprIR::Property(_) = node.data()
+                && let Some(operand) = node.get_child(0)
+                && let ExprIR::Variable(var_name) = operand.data()
                 && var_name == entity_alias
             {
                 return Err(format!("'{entity_alias}' not defined; undefined attribute"));
@@ -1794,8 +1887,8 @@ impl Binder {
 
     fn bind_set_items(
         &mut self,
-        items: Vec<SetItem<Arc<String>, Arc<String>>>,
-    ) -> Result<Vec<SetItem<Arc<String>, Variable>>, String> {
+        items: Vec<SetItem<ArcStr, ArcStr>>,
+    ) -> Result<Vec<SetItem<ArcStr, Variable>>, String> {
         let mut res = Vec::with_capacity(items.len());
         for item in items {
             match item {
@@ -1819,30 +1912,26 @@ impl Binder {
 
     fn bind_expr(
         &mut self,
-        expr: &QueryExpr<Arc<String>>,
+        expr: &QueryExpr<ArcStr>,
     ) -> Result<QueryExpr<Variable>, String> {
         self.bind_expr_with_locals(expr, &mut vec![])
     }
 
     fn bind_expr_with_locals(
         &mut self,
-        expr: &QueryExpr<Arc<String>>,
-        locals: &mut Vec<HashMap<Arc<String>, Variable>>,
+        expr: &QueryExpr<ArcStr>,
+        locals: &mut Vec<HashMap<ArcStr, Variable>>,
     ) -> Result<QueryExpr<Variable>, String> {
         let root = expr.root();
         Ok(Arc::new(self.bind_expr_node(expr, &root, locals)?))
     }
 
-    #[allow(
-        clippy::only_used_in_recursion,
-        clippy::too_many_lines,
-        clippy::needless_pass_by_value
-    )]
+    #[allow(clippy::only_used_in_recursion, clippy::needless_pass_by_value)]
     fn bind_expr_node(
         &mut self,
-        expr: &DynTree<ExprIR<Arc<String>>>,
-        node_ref: &DynNode<ExprIR<Arc<String>>>,
-        locals: &mut Vec<HashMap<Arc<String>, Variable>>,
+        expr: &DynTree<ExprIR<ArcStr>>,
+        node_ref: &DynNode<ExprIR<ArcStr>>,
+        locals: &mut Vec<HashMap<ArcStr, Variable>>,
     ) -> Result<DynTree<ExprIR<Variable>>, String> {
         match node_ref.data() {
             ExprIR::Variable(name) => {
@@ -1857,7 +1946,7 @@ impl Binder {
                 let bound_var: Variable =
                     self.fresh_var(Some(Alias::Named(name.clone())), Type::Any, scope_id);
                 // Reserve the ID slot in env_stack with a unique key.
-                let key = Arc::new(format!("_quant_{}_{}", scope_id, bound_var.id));
+                let key = ArcStr::from(format!("_quant_{}_{}", scope_id, bound_var.id));
                 self.env_stack[scope_id as usize].insert(key, bound_var.clone());
 
                 // Bind child[0] (the iterable) BEFORE introducing the
@@ -1892,7 +1981,7 @@ impl Binder {
                 let bound_var: Variable =
                     self.fresh_var(Some(Alias::Named(name.clone())), Type::Any, scope_id);
                 // Reserve the ID slot in env_stack with a unique key.
-                let key = Arc::new(format!("_lc_{}_{}", scope_id, bound_var.id));
+                let key = ArcStr::from(format!("_lc_{}_{}", scope_id, bound_var.id));
                 self.env_stack[scope_id as usize].insert(key, bound_var.clone());
 
                 // Bind child[0] (the iterable) BEFORE introducing the
@@ -1934,11 +2023,11 @@ impl Binder {
                 let scope_id = self.env_stack.len() as u32 - 1;
                 let bound_acc: Variable =
                     self.fresh_var(Some(Alias::Named(acc_name.clone())), Type::Any, scope_id);
-                let key = Arc::new(format!("_reduce_acc_{}_{}", scope_id, bound_acc.id));
+                let key = ArcStr::from(format!("_reduce_acc_{}_{}", scope_id, bound_acc.id));
                 self.env_stack[scope_id as usize].insert(key, bound_acc.clone());
                 let bound_iter: Variable =
                     self.fresh_var(Some(Alias::Named(iter_name.clone())), Type::Any, scope_id);
-                let key = Arc::new(format!("_reduce_iter_{}_{}", scope_id, bound_iter.id));
+                let key = ArcStr::from(format!("_reduce_iter_{}_{}", scope_id, bound_iter.id));
                 self.env_stack[scope_id as usize].insert(key, bound_iter.clone());
 
                 let mut children_iter = node_ref.children();
@@ -1990,7 +2079,7 @@ impl Binder {
 
                 // Snapshot outer scope so pattern-local aliases can be
                 // cleaned up after binding (they must not leak outward).
-                let outer_scope_names: HashSet<Arc<String>> =
+                let outer_scope_names: HashSet<ArcStr> =
                     self.current_env().keys().cloned().collect();
 
                 // Temporarily inject local comprehension variables into
@@ -2005,7 +2094,11 @@ impl Binder {
                 // bind_graph uses define_name_in_scope which reuses
                 // outer-scope variables (e.g. 'n' from MATCH) and creates
                 // fresh variables only for new aliases (anonymous nodes/rels).
-                let bound_graph = self.bind_graph(graph, false)?;
+                // Labels inside a pattern comprehension constrain it only,
+                // not the outer MATCH that bound a shared node.
+                let bound_graph = self.with_node_labels_rolled_back(false, |binder| {
+                    binder.bind_graph(graph, false, false)
+                })?;
 
                 let children = node_ref
                     .children()
@@ -2098,7 +2191,7 @@ impl Binder {
                         if let Some(first_child) = children.first()
                             && let ExprIR::Variable(v) = first_child.root().data()
                             && v.ty == Type::Path
-                            && !self.varlen_rel_var_ids.contains(&(v.scope_id, v.id))
+                            && !self.varlen_rel_var_ids.contains(&v.key())
                         {
                             return Err("Type mismatch: expected Map, Node, Edge, \
                                          Datetime, Date, Time, Duration, Null, \
@@ -2172,7 +2265,7 @@ impl Binder {
                     ExprIR::Pattern(pattern) => {
                         // Snapshot outer scope so pattern-local aliases can be
                         // cleaned up after binding (they must not leak outward).
-                        let outer_scope_names: HashSet<Arc<String>> =
+                        let outer_scope_names: HashSet<ArcStr> =
                             self.current_env().keys().cloned().collect();
 
                         // Temporarily inject local comprehension variables into
@@ -2187,7 +2280,7 @@ impl Binder {
                         // (e.g. in WHERE clause OR branches) don't leak into
                         // the outer MATCH pattern's label accumulation.
                         let saved_labels = self.node_labels.clone();
-                        let result = self.bind_graph(&pattern, false);
+                        let result = self.bind_graph(&pattern, false, true);
                         self.node_labels = saved_labels;
 
                         // Remove pattern-local aliases so they don't leak into
@@ -2248,7 +2341,7 @@ impl Binder {
 
     fn define_name_in_scope(
         &mut self,
-        name: Arc<String>,
+        name: ArcStr,
         ty: Type,
         allow_reuse: bool,
     ) -> Result<Variable, String> {
@@ -2321,7 +2414,7 @@ impl Binder {
 
     fn project_name(
         &mut self,
-        name: &Arc<String>,
+        name: &ArcStr,
         ty: Type,
     ) -> Variable {
         let var = self.fresh_var(
@@ -2335,8 +2428,8 @@ impl Binder {
 
     fn resolve_name(
         &mut self,
-        name: &Arc<String>,
-        locals: &[HashMap<Arc<String>, Variable>],
+        name: &ArcStr,
+        locals: &[HashMap<ArcStr, Variable>],
     ) -> Result<Variable, String> {
         // Special placeholder for aggregate function ordering - always create a fresh variable
         if name.as_str() == "__agg_order_by_placeholder__" {
@@ -2344,7 +2437,7 @@ impl Binder {
             let var = self.fresh_var(Some(Alias::Named(name.clone())), Type::Any, scope_id);
             // Insert with a unique key so each placeholder occupies its own
             // slot in the env (keeping env.len() == next available ID).
-            let key = Arc::new(format!("__agg_placeholder_{}", var.id));
+            let key = ArcStr::from(format!("__agg_placeholder_{}", var.id));
             self.env_stack[scope_id as usize].insert(key, var.clone());
             return Ok(var);
         }
@@ -2608,8 +2701,7 @@ fn expr_tree_to_value(tree: &DynTree<ExprIR<Variable>>) -> Option<Value> {
                 Some(Value::List(Arc::new(elements)))
             }
             ExprIR::Map => {
-                let mut entries: Vec<(Arc<String>, Value)> =
-                    Vec::with_capacity(node.num_children());
+                let mut entries: Vec<(ArcStr, Value)> = Vec::with_capacity(node.num_children());
                 for child in node.children() {
                     let ExprIR::Constant(Value::String(key)) = child.data() else {
                         return None;
@@ -2745,9 +2837,9 @@ fn rewrite_compiled_regex(
 /// sub-tree that structurally matches a projected aggregation with a variable
 /// reference to the projection alias.
 fn replace_agg_subtrees(
-    node: &DynNode<ExprIR<Arc<String>>>,
-    exprs: &[(Arc<String>, QueryExpr<Arc<String>>)],
-) -> DynTree<ExprIR<Arc<String>>> {
+    node: &DynNode<ExprIR<ArcStr>>,
+    exprs: &[(ArcStr, QueryExpr<ArcStr>)],
+) -> DynTree<ExprIR<ArcStr>> {
     // If this node is an aggregate function, check if the subtree rooted here
     // matches any projected aggregation.
     if let ExprIR::FuncInvocation(func) = node.data()
@@ -2771,22 +2863,41 @@ fn replace_agg_subtrees(
     new_tree
 }
 
+/// 2^63: the first float above the `i64` range, and the negation of its first
+/// float below it (`i64::MIN` is exactly `-2^63`).
+const I64_RANGE_BOUND: f64 = 9_223_372_036_854_775_808.0;
+
+/// Whether two constants are the same value. An `Int` and a `Float` match
+/// only when the float is that exact integer: `Value`'s own equality rounds the
+/// integer to `f64`, which would conflate neighbours past 2^53.
+fn constants_equal(
+    a: &Value,
+    b: &Value,
+) -> bool {
+    match (a, b) {
+        (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => {
+            f.fract() == 0.0 && *f >= -I64_RANGE_BOUND && *f < I64_RANGE_BOUND && *f as i64 == *i
+        }
+        _ => a == b,
+    }
+}
+
 /// Compare two raw (pre-bind) expression trees structurally, ignoring
 /// internal `__agg_order_by_placeholder__` variables that the parser
 /// appends to aggregate functions.
 fn raw_exprs_structurally_equal(
-    a: &DynTree<ExprIR<Arc<String>>>,
-    b: &DynTree<ExprIR<Arc<String>>>,
+    a: &DynTree<ExprIR<ArcStr>>,
+    b: &DynTree<ExprIR<ArcStr>>,
 ) -> bool {
-    fn is_agg_placeholder(node: &ExprIR<Arc<String>>) -> bool {
+    fn is_agg_placeholder(node: &ExprIR<ArcStr>) -> bool {
         matches!(node, ExprIR::Variable(v) if v.as_str() == "__agg_order_by_placeholder__")
     }
 
     fn nodes_eq(
-        a: &DynTree<ExprIR<Arc<String>>>,
-        a_idx: orx_tree::NodeIdx<Dyn<ExprIR<Arc<String>>>>,
-        b: &DynTree<ExprIR<Arc<String>>>,
-        b_idx: orx_tree::NodeIdx<Dyn<ExprIR<Arc<String>>>>,
+        a: &DynTree<ExprIR<ArcStr>>,
+        a_idx: orx_tree::NodeIdx<Dyn<ExprIR<ArcStr>>>,
+        b: &DynTree<ExprIR<ArcStr>>,
+        b_idx: orx_tree::NodeIdx<Dyn<ExprIR<ArcStr>>>,
     ) -> bool {
         let a_node = a.node(a_idx);
         let b_node = b.node(b_idx);
@@ -2813,19 +2924,48 @@ fn raw_exprs_structurally_equal(
     }
 
     fn expr_ir_eq(
-        a: &ExprIR<Arc<String>>,
-        b: &ExprIR<Arc<String>>,
+        a: &ExprIR<ArcStr>,
+        b: &ExprIR<ArcStr>,
     ) -> bool {
         match (a, b) {
-            (ExprIR::Variable(va), ExprIR::Variable(vb)) => va == vb,
+            // Constants match when they are equal values, as in C
+            // (`SIValue_Compare`): `3` matches `3.0`, `null` matches only
+            // `null`, and values of unrelated types never match.
+            (ExprIR::Constant(va), ExprIR::Constant(vb)) => constants_equal(va, vb),
+            (ExprIR::Variable(va), ExprIR::Variable(vb))
+            | (ExprIR::ListComprehension(va), ExprIR::ListComprehension(vb)) => va == vb,
             (ExprIR::FuncInvocation(fa), ExprIR::FuncInvocation(fb)) => fa.name == fb.name,
-            (ExprIR::Constant(Value::String(sa)), ExprIR::Constant(Value::String(sb))) => sa == sb,
-            (ExprIR::Constant(Value::Int(ia)), ExprIR::Constant(Value::Int(ib))) => ia == ib,
-            (ExprIR::Constant(Value::Float(fa)), ExprIR::Constant(Value::Float(fb))) => fa == fb,
-            (ExprIR::Constant(Value::Bool(ba)), ExprIR::Constant(Value::Bool(bb))) => ba == bb,
             (ExprIR::Property(pa), ExprIR::Property(pb)) => pa == pb,
             (ExprIR::Parameter(pa), ExprIR::Parameter(pb)) => pa == pb,
-            _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+            (ExprIR::Case { has_subject: sa }, ExprIR::Case { has_subject: sb }) => sa == sb,
+            (
+                ExprIR::Quantifier {
+                    quantifier_type: qa,
+                    var: va,
+                },
+                ExprIR::Quantifier {
+                    quantifier_type: qb,
+                    var: vb,
+                },
+            ) => qa == qb && va == vb,
+            (ExprIR::Reduce(ra), ExprIR::Reduce(rb)) => {
+                ra.accumulator == rb.accumulator && ra.iterator == rb.iterator
+            }
+            (ExprIR::ShortestPath(sa), ExprIR::ShortestPath(sb)) => {
+                sa.rel_types == sb.rel_types
+                    && sa.min_hops == sb.min_hops
+                    && sa.max_hops == sb.max_hops
+                    && sa.directed == sb.directed
+            }
+            (ExprIR::CompiledRegex(ra), ExprIR::CompiledRegex(rb)) => {
+                ra.kind == rb.kind && ra.regex.as_str() == rb.regex.as_str()
+            }
+            // The remaining variants carry no payload, except the graph
+            // patterns (`Pattern`, `PatternComprehension`, `NestedPlan`),
+            // which are not compared: their anonymous elements get a fresh
+            // name per occurrence, so two copies of the same pattern would
+            // never compare equal.
+            _ => discriminant(a) == discriminant(b),
         }
     }
 
@@ -2948,6 +3088,29 @@ mod tests {
         for (parenthesised, plain) in different {
             assert_ne!(bound(parenthesised), bound(plain), "{parenthesised}");
         }
+    }
+
+    /// Mixed `Int`/`Float` constants are equal only when the float is exactly
+    /// that integer, so ids past 2^53 are not conflated.
+    #[test]
+    fn constants_equal_compares_mixed_numbers_exactly() {
+        use super::constants_equal;
+        use crate::runtime::value::Value;
+
+        assert!(constants_equal(&Value::Int(3), &Value::Float(3.0)));
+        assert!(constants_equal(&Value::Float(3.0), &Value::Int(3)));
+        assert!(!constants_equal(&Value::Int(4), &Value::Float(3.0)));
+        assert!(!constants_equal(&Value::Int(3), &Value::Float(3.5)));
+        assert!(!constants_equal(
+            &Value::Int(9_007_199_254_740_993),
+            &Value::Float(9_007_199_254_740_992.0)
+        ));
+        assert!(constants_equal(
+            &Value::Int(9_007_199_254_740_992),
+            &Value::Float(9_007_199_254_740_992.0)
+        ));
+        assert!(!constants_equal(&Value::Int(1), &Value::Float(f64::NAN)));
+        assert!(!constants_equal(&Value::Null, &Value::Int(0)));
     }
 
     /// An unnamed entity is a variable of its own: no name a query can write,

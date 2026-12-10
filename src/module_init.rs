@@ -22,21 +22,20 @@
 //! Any hard failure during critical init steps returns `Status::Err` so Redis
 //! can reject loading an incomplete module.
 
+use crate::banner;
 use crate::commands::constraint::{Settling, settle_constraint};
-#[cfg(feature = "index-falkordb")]
 use crate::config::CONFIGURATION_INDEX_BUILD_THREAD_COUNT;
 use crate::config::{
     CONFIGURATION_INDEX_WORKER_THREADS, CONFIGURATION_JS_HEAP_SIZE, CONFIGURATION_JS_STACK_SIZE,
     CONFIGURATION_NODE_CREATION_BUFFER, CONFIGURATION_TEMP_FOLDER, OMP_THREAD_COUNT,
     apply_module_args, get_thread_count, normalize_node_creation_buffer,
 };
-#[cfg(feature = "index-falkordb")]
 use crate::graph_core::RedisBuildHost;
 use crate::graph_core::rename_graph;
 use crate::redis_type::on_persistence;
 use crate::telemetry;
+use arcstr::ArcStr;
 use graph::graph::constraint::ConstraintStatus;
-#[cfg(feature = "index-falkordb")]
 use graph::index::falkordb::online_build;
 use graph::{
     graph::graphblas::matrix::init,
@@ -90,8 +89,6 @@ static RedisModuleEvent_Shutdown: RedisModuleEvent = RedisModuleEvent { id: 5, d
 
 /// Subevent: this instance is now a master.
 const REDISMODULE_EVENT_REPLROLECHANGED_NOW_MASTER: u64 = 0;
-/// Subevent: this instance is now a replica.
-const REDISMODULE_EVENT_REPLROLECHANGED_NOW_REPLICA: u64 = 1;
 
 unsafe extern "C" {
     fn pthread_atfork(
@@ -207,6 +204,7 @@ pub fn graph_init(
     args: &[ValkeyString],
 ) -> Status {
     graph::thread_id::set_main_thread();
+    banner::print();
     panic::set_hook(Box::new(|info| {
         // Route the panic message + backtrace through RedisModule_Log so
         // it lands in the Redis log file uploaded by CI on test failure.
@@ -420,11 +418,8 @@ pub fn graph_init(
     // `enqueue_entry` reads the live value straight off the main thread.
     telemetry::start_flusher_thread();
 
-    // Initialize cached replica state and subscribe to role-change events so
-    // telemetry is suppressed when this instance is a replica: a replica must not
-    // create keys of its own, and its stream is the master's, brought over by the
-    // last full resync.
-    telemetry::set_is_replica(ctx.get_flags().contains(ContextFlags::SLAVE));
+    // Subscribe to role-change events. Telemetry does not ask about the role: the
+    // streams are node-local, and a replica logs the reads it serves.
     unsafe {
         let res = RedisModule_SubscribeToServerEvent.unwrap()(
             ctx.ctx,
@@ -484,7 +479,6 @@ pub fn graph_init(
     // The native index's background builder: runs the indexer batches of every index left
     // `Building`, however its `CREATE INDEX` arrived, on workers of its own, so a build never takes
     // a query thread. Started before any graph exists: a commit made before would start no build.
-    #[cfg(feature = "index-falkordb")]
     online_build::start(
         (*CONFIGURATION_INDEX_BUILD_THREAD_COUNT.lock(ctx)).max(1) as usize,
         Arc::new(RedisBuildHost),
@@ -511,12 +505,15 @@ extern "C" fn info_func(
     }
 }
 
-const unsafe extern "C" fn on_flush(
+/// Flush event callback. Tells telemetry a flush is under way, so that a graph freed
+/// by it queues no stream deletion (see `telemetry::queue_streams_of_freed_graph`).
+unsafe extern "C" fn on_flush(
     _ctx: *mut RedisModuleCtx,
     _eid: RedisModuleEvent,
-    _subevent: u64,
+    subevent: u64,
     _data: *mut c_void,
 ) {
+    telemetry::set_flush_in_progress(subevent == raw::REDISMODULE_SUBEVENT_FLUSHDB_START);
 }
 
 /// Shutdown event handler — runs only under `RS_GLOBAL_DTORS` (sanitizer
@@ -537,10 +534,7 @@ unsafe extern "C" fn on_shutdown(
     // Stop the index builder before the pool. Its workers get a bounded wait, since one may be
     // waiting for the GIL this handler holds; one left behind may still read or free a graph
     // version, so GraphBLAS and RediSearch are then left to the exiting process.
-    #[cfg(feature = "index-falkordb")]
     let builder_exited = online_build::stop();
-    #[cfg(not(feature = "index-falkordb"))]
-    let builder_exited = true;
     threadpool::shutdown();
     if builder_exited {
         graph::graph::graphblas::matrix::shutdown();
@@ -554,7 +548,6 @@ unsafe extern "C" fn on_role_change(
     subevent: u64,
     _data: *mut c_void,
 ) {
-    telemetry::set_is_replica(subevent == REDISMODULE_EVENT_REPLROLECHANGED_NOW_REPLICA);
     // A role change means a replication topology exists (or is being set
     // up); keep building effects buffers from here on.
     crate::graph_core::REPLICATION_CONSUMERS.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -602,7 +595,7 @@ fn enforce_pending_constraints_after_promotion() {
                     .map(|c| Settling {
                         ct: c.ct,
                         entity_type: c.entity_type,
-                        label: Arc::clone(&c.label),
+                        label: ArcStr::clone(&c.label),
                         properties: c.properties.clone(),
                     })
                     .collect()

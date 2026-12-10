@@ -1,6 +1,6 @@
 import Columnar.Emitter
 /-
-`GatherItem` (graph/src/runtime/ops/batched_result_emitter.rs:40-430): the typed lanes the
+`GatherItem` (graph/src/runtime/ops/batched_result_emitter.rs): the typed lanes the
 emitter packs one item per output row into, and how they become columns — proved ONCE
 generically, then instantiated per lane.
 
@@ -110,7 +110,7 @@ theorem specFinish_get {C : Type} (cols : List Nat) (ls : List (List C)) (o : Ou
             intro o' hp; simp only [List.foldl_cons]
             rw [ihp _ (fun q hq => hp q (List.mem_cons_of_mem _ hq))]
             simp only [setCol]
-            rw [if_neg (fun he => hp p (List.mem_cons_self ..) he.symm)]
+            rw [ite_eq_right (fun he => hp p (List.mem_cons_self ..) he.symm)]
         rw [keep _ _ (fun p hp => fun he => hn'.1 (he ▸ (List.of_mem_zip hp).1))]
         simp [setCol]
       | succ i =>
@@ -265,7 +265,7 @@ theorem giVarLen_lawful : Lawful (giVarLen : GI _ _ _ (Cell F W)) vlCols vlVal :
         simp [giVarLen, wantsPath, hd, hc, hp, vlVal, vlCell]
     finish_ok l b o := by
       cases hd : b.distinct <;> cases hc : b.copy <;> cases hp : b.path <;>
-        simp [giVarLen, specFinish, vlCols, hd, hc, hp, vlCell] }⟩
+        simp [giVarLen, specFinish, vlCols, hd, hc, hp] }⟩
 
 /-- `Value` (binding: the alias): one value lane. -/
 def giValue : GI W Nat (List W) (Cell F W) where
@@ -332,6 +332,23 @@ theorem rowIter_spec {I : Type} (x : I) (xs : List I) :
   · induction xs with
     | nil => rfl
     | cons y ys ih => simp [drainIt, rowIterNext, ih]
+
+/-- `RowIter::size_hint` (#3437): `Spread`/`Many` forward their inner iterator's hint
+(`inner`), `One` reports its exact remaining count. -/
+def rowIterSizeHint {I : Type} (inner : List I → Nat × Option Nat) : RowIter I → Nat × Option Nat
+  | .one x => (x.toList.length, some x.toList.length)
+  | .spread xs => inner xs
+  | .many xs => inner xs
+
+/-- The hint is exact whenever the inner iterators' hints are: it is never a wrong buffer size. -/
+theorem rowIterSizeHint_exact {I : Type} (inner : List I → Nat × Option Nat)
+    (h : ∀ xs, inner xs = (xs.length, some xs.length)) (it : RowIter I) :
+    rowIterSizeHint inner it = ((rowIterList it).length, some (rowIterList it).length) := by
+  cases it <;> simp [rowIterSizeHint, rowIterList, h]
+
+/-- After `next` drains a `One`, the hint is `(0, Some(0))`. -/
+theorem rowIterSizeHint_one_next {I : Type} (inner : List I → Nat × Option Nat) (x : Option I) :
+    rowIterSizeHint inner (rowIterNext (.one x)).2 = (0, some 0) := rfl
 
 /-! ## `BatchedResultEmitter::new` (:774), `new_without_alias` (:784), `batch` (:760) -/
 

@@ -112,6 +112,7 @@
 //! (`Resident ⇄ Cold` is cache state over identical bytes, and must be mutable
 //! from outside the versioned tree) — not for versioned state.
 
+use arcstr::ArcStr;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -119,6 +120,7 @@ use roaring::RoaringTreemap;
 use rustc_hash::FxHashMap;
 
 use super::graphblas::serialization::{Decode, Encode, Reader, Writer};
+use super::schema::NameMap;
 use crate::runtime::value::Value;
 
 /// Highest `u16`, reserved as "no attribute".
@@ -132,55 +134,18 @@ pub const ATTRIBUTE_ID_NONE: u16 = u16::MAX;
 /// [`ATTRIBUTE_ID_NONE`] is reserved: ids run `0..MAX_ATTRIBUTES`.
 pub const MAX_ATTRIBUTES: usize = ATTRIBUTE_ID_NONE as usize;
 
-/// Insertion-ordered map of attribute names to attribute indices.
-///
-/// Maintains both a `Vec<Arc<String>>` (for stable index → name lookup and
-/// deterministic iteration order) and a `FxHashMap<Arc<String>, u16>` for
-/// O(1) name → index resolution on the hot read path.
-#[derive(Default, Clone)]
-pub struct AttrNameMap {
-    vec: Vec<Arc<String>>,
-    index: FxHashMap<Arc<String>, u16>,
-}
-
-impl<'a> IntoIterator for &'a AttrNameMap {
-    type Item = &'a Arc<String>;
-    type IntoIter = std::slice::Iter<'a, Arc<String>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
+/// The property-key names, one list for the whole graph (see
+/// [`Schema::property_keys`](super::schema::Schema::property_keys)): a
+/// [`NameMap::PropertyKeys`], whose ids fit a `u16`.
+pub type AttrNameMap = NameMap;
 
 impl AttrNameMap {
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.vec.len()
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.vec.is_empty()
-    }
-
-    #[must_use]
-    pub fn get(
-        &self,
-        idx: usize,
-    ) -> Option<&Arc<String>> {
-        self.vec.get(idx)
-    }
-
-    pub fn iter(&self) -> std::slice::Iter<'_, Arc<String>> {
-        self.vec.iter()
-    }
-
-    #[must_use]
     pub fn get_index_of(
         &self,
-        name: &Arc<String>,
+        name: &ArcStr,
     ) -> Option<usize> {
-        self.index.get(name).map(|&i| i as usize)
+        self.id_of(name)
     }
 
     /// Intern `name`, doing nothing if the dictionary is already full.
@@ -190,27 +155,18 @@ impl AttrNameMap {
     /// `get_or_create` and compare against [`ATTRIBUTE_ID_NONE`].
     pub fn insert(
         &mut self,
-        name: Arc<String>,
+        name: &ArcStr,
     ) {
-        if self.index.contains_key(&name) {
-            return;
-        }
-        if self.vec.len() >= MAX_ATTRIBUTES {
-            return;
-        }
-        let idx = self.vec.len() as u16;
-        self.vec.push(name.clone());
-        self.index.insert(name, idx);
+        self.get_or_insert(name);
     }
 
     /// Resolve `name` to its id, interning it if this graph has not seen it.
     ///
-    /// The single place ids are minted. There is exactly one of these tables per
-    /// graph — shared by the node and relationship stores — so an id means the same
-    /// attribute wherever it appears: in a span, in the RDB, in a `GRAPH.EFFECT`, or
-    /// in a compact reply. Per-store tables would number the same name differently
-    /// for nodes and relationships, and a bare id on the wire would then land on the
-    /// wrong attribute on a replica (#2457).
+    /// There is exactly one of these tables per graph — shared by the node and
+    /// relationship stores — so an id means the same attribute wherever it appears: in
+    /// a span, in the RDB, in a `GRAPH.EFFECT`, or in a compact reply. Per-store tables
+    /// would number the same name differently for nodes and relationships, and a bare
+    /// id on the wire would then land on the wrong attribute on a replica (#2457).
     ///
     /// Matches C, whose `GraphContext_FindOrAddAttribute` likewise takes no entity
     /// type and mints from one array.
@@ -218,36 +174,19 @@ impl AttrNameMap {
     /// Returns [`ATTRIBUTE_ID_NONE`] once [`MAX_ATTRIBUTES`] names are interned,
     /// as C's `GraphContext_FindOrAddAttribute` does when its table is full. The
     /// id space is `u16`, so without the cap the 65,537th distinct name would take
-    /// `self.vec.len() as u16` == 0 and **alias attribute 0** — reads of an
-    /// unrelated, long-established property would start returning the new one's
-    /// values. Refusing to mint keeps the failure confined to the name that could
-    /// not be added: `ATTRIBUTE_ID_NONE` resolves to no entry, so the property
-    /// reads as absent, and `decode_with_count` already rejects it on the wire.
+    /// `len as u16` == 0 and **alias attribute 0** — reads of an unrelated,
+    /// long-established property would start returning the new one's values. Refusing
+    /// to mint keeps the failure confined to the name that could not be added:
+    /// `ATTRIBUTE_ID_NONE` resolves to no entry, so the property reads as absent, and
+    /// `decode_with_count` already rejects it on the wire. The cap is the property-key
+    /// list's capacity, which [`NameMap::get_or_insert`] enforces.
     pub fn get_or_create(
         &mut self,
-        name: &Arc<String>,
+        name: &ArcStr,
     ) -> u16 {
-        if let Some(&idx) = self.index.get(name) {
-            return idx;
-        }
-        if self.vec.len() >= MAX_ATTRIBUTES {
-            return ATTRIBUTE_ID_NONE;
-        }
-        let idx = self.vec.len() as u16;
-        self.vec.push(Arc::clone(name));
-        self.index.insert(Arc::clone(name), idx);
-        idx
-    }
-}
-
-impl std::ops::Index<usize> for AttrNameMap {
-    type Output = Arc<String>;
-
-    fn index(
-        &self,
-        idx: usize,
-    ) -> &Arc<String> {
-        &self.vec[idx]
+        self.get_or_insert(name)
+            .and_then(|id| u16::try_from(id).ok())
+            .unwrap_or(ATTRIBUTE_ID_NONE)
     }
 }
 
@@ -1178,6 +1117,45 @@ impl AttributeStore {
         self.data.get(key)?.get(attr_idx)
     }
 
+    /// Integer-lane variant of [`Self::get_attrs_by_idx_batch_into`]: pushes
+    /// one `i64` per key into `out`, calling `on_null(i)` (and pushing a `0`
+    /// placeholder) where key `i` has no value or a null one. Reads the packed
+    /// payload directly, so no `Value` is built, classified or dropped per key.
+    ///
+    /// Returns `false` at the first value that is neither an integer nor null;
+    /// `out` then holds a partial result the caller discards.
+    pub fn get_int_attrs_by_idx_batch_into(
+        &self,
+        keys: &[u64],
+        attr_idx: u16,
+        out: &mut Vec<i64>,
+        mut on_null: impl FnMut(usize),
+    ) -> bool {
+        out.reserve(keys.len());
+        for (i, &key) in keys.iter().enumerate() {
+            let entry = self.data.get(key).and_then(|span| {
+                let entries = span.entries();
+                entries
+                    .binary_search_by_key(&attr_idx, |attr| attr.id)
+                    .ok()
+                    .map(|pos| entries[pos])
+            });
+            match entry {
+                Some(PackedAttr {
+                    tag: Tag::Int,
+                    payload,
+                    ..
+                }) => out.push(i64::from_le_bytes(payload)),
+                None | Some(PackedAttr { tag: Tag::Null, .. }) => {
+                    on_null(i);
+                    out.push(0);
+                }
+                Some(_) => return false,
+            }
+        }
+        true
+    }
+
     /// Batch variant of `get_attr_by_idx` for a list of keys with the same
     /// `attr_idx`. Pushes one `Value` per key into `out`, substituting
     /// `default` for missing entries.
@@ -1558,9 +1536,10 @@ impl Decode<19> for AttributeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::schema::NameList;
 
-    fn name(s: &str) -> Arc<String> {
-        Arc::new(s.to_string())
+    fn name(s: &str) -> ArcStr {
+        ArcStr::from(s)
     }
 
     /// A store paired with the attribute dictionary that now lives on `Graph`.
@@ -1569,7 +1548,7 @@ mod tests {
     /// across versions — not where the dictionary lives, so pairing the two here keeps
     /// them in their original shape. `Deref` forwards everything that does not need the
     /// dictionary; the handful of methods that do are shadowed below.
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct TestStore {
         names: AttrNameMap,
         store: AttributeStore,
@@ -1577,7 +1556,10 @@ mod tests {
 
     impl TestStore {
         fn new() -> Self {
-            Self::default()
+            Self {
+                names: AttrNameMap::PropertyKeys(NameList::default()),
+                store: AttributeStore::new(),
+            }
         }
 
         /// Clones the dictionary alongside the store, which is what `Graph::new_version`
@@ -1591,14 +1573,14 @@ mod tests {
 
         fn get_or_create_attr_id(
             &mut self,
-            attr: &Arc<String>,
+            attr: &ArcStr,
         ) -> u16 {
             self.names.get_or_create(attr)
         }
 
         fn get_attr_id(
             &self,
-            attr: &Arc<String>,
+            attr: &ArcStr,
         ) -> Option<usize> {
             self.names.get_index_of(attr)
         }
@@ -1606,7 +1588,7 @@ mod tests {
         fn get_attr(
             &self,
             key: u64,
-            attr: &Arc<String>,
+            attr: &ArcStr,
         ) -> Option<Value> {
             let idx = self.names.get_index_of(attr)? as u16;
             self.store.get_attr_by_idx(key, idx)
@@ -1615,7 +1597,7 @@ mod tests {
         fn get_all_attrs(
             &self,
             key: u64,
-        ) -> impl Iterator<Item = (Arc<String>, Value)> + '_ {
+        ) -> impl Iterator<Item = (ArcStr, Value)> + '_ {
             self.store
                 .get_all_attrs_by_id(key)
                 .filter_map(|(id, value)| self.names.get(id as usize).map(|n| (n.clone(), value)))
@@ -1679,9 +1661,9 @@ mod tests {
             Value::Date(19_723),
             Value::Time(-1),
             Value::Duration(i64::MAX),
-            Value::String(Arc::new("hello".to_string())),
+            Value::String(ArcStr::from("hello")),
             Value::List(Arc::new(
-                [Value::Int(1), Value::String(Arc::new("x".to_string()))]
+                [Value::Int(1), Value::String(ArcStr::from("x"))]
                     .into_iter()
                     .collect(),
             )),
@@ -1740,8 +1722,8 @@ mod tests {
 
     #[test]
     fn mixed_scalar_and_heap_interleaved() {
-        let s1 = Value::String(Arc::new("first".to_string()));
-        let s2 = Value::String(Arc::new("second".to_string()));
+        let s1 = Value::String(ArcStr::from("first"));
+        let s2 = Value::String(ArcStr::from("second"));
         let store = store_with(&[(
             1,
             &[
@@ -1760,15 +1742,15 @@ mod tests {
 
     #[test]
     fn heap_free_list_reuse_on_overwrite() {
-        let mut store = store_with(&[(1, &[("s", Value::String(Arc::new("old".to_string())))])]);
+        let mut store = store_with(&[(1, &[("s", Value::String(ArcStr::from("old")))])]);
         let s = store.get_or_create_attr_id(&name("s"));
         let mut attrs = FxHashMap::default();
-        attrs.insert(1u64, vec![(s, Value::String(Arc::new("new".to_string())))]);
+        attrs.insert(1u64, vec![(s, Value::String(ArcStr::from("new")))]);
         store.insert_attrs(&attrs).unwrap();
 
         assert_eq!(
             store.get_attr(1, &name("s")),
-            Some(Value::String(Arc::new("new".to_string())))
+            Some(Value::String(ArcStr::from("new")))
         );
         // The old string's heap slot must be recycled, not leaked.
         let block = store.data.block(0).unwrap();
@@ -1867,21 +1849,21 @@ mod tests {
 
     #[test]
     fn snapshot_isolation_heap_values() {
-        let v1 = store_with(&[(1, &[("s", Value::String(Arc::new("v1".to_string())))])]);
+        let v1 = store_with(&[(1, &[("s", Value::String(ArcStr::from("v1")))])]);
         let mut v2 = v1.new_version();
 
         let s = v2.get_or_create_attr_id(&name("s"));
         let mut attrs = FxHashMap::default();
-        attrs.insert(1u64, vec![(s, Value::String(Arc::new("v2".to_string())))]);
+        attrs.insert(1u64, vec![(s, Value::String(ArcStr::from("v2")))]);
         v2.insert_attrs(&attrs).unwrap();
 
         assert_eq!(
             v1.get_attr(1, &name("s")),
-            Some(Value::String(Arc::new("v1".to_string())))
+            Some(Value::String(ArcStr::from("v1")))
         );
         assert_eq!(
             v2.get_attr(1, &name("s")),
-            Some(Value::String(Arc::new("v2".to_string())))
+            Some(Value::String(ArcStr::from("v2")))
         );
     }
 
@@ -1919,6 +1901,32 @@ mod tests {
         let mut out = Vec::new();
         store.get_attrs_by_idx_batch_into(&[1, 2, 3], idx, &Value::Null, &mut out);
         assert_eq!(out, vec![Value::Int(1), Value::Null, Value::Null]);
+    }
+
+    #[test]
+    fn batch_get_ints_reports_nulls_and_stops_at_a_non_int() {
+        let store = store_with(&[
+            (1, &[("a", Value::Int(7))]),
+            (2, &[("a", Value::Null)]),
+            (3, &[("b", Value::Int(2))]),
+            (4, &[("a", Value::Int(-9))]),
+            (5, &[("a", Value::Float(1.5))]),
+        ]);
+        let idx = store.get_attr_id(&name("a")).unwrap() as u16;
+
+        // An integer run, a null value, a missing attribute and an absent key:
+        // each of the last three calls `on_null` and leaves a 0 placeholder.
+        let (mut out, mut nulls) = (Vec::new(), Vec::new());
+        assert!(
+            store.get_int_attrs_by_idx_batch_into(&[1, 2, 3, 4, 99], idx, &mut out, |i| nulls
+                .push(i))
+        );
+        assert_eq!(out, vec![7, 0, 0, -9, 0]);
+        assert_eq!(nulls, vec![1, 2, 4]);
+
+        // A value that is neither an integer nor null ends the batch.
+        let mut out = Vec::new();
+        assert!(!store.get_int_attrs_by_idx_batch_into(&[1, 5, 4], idx, &mut out, |_| {}));
     }
 
     /// First id of block `block_idx` under the default grain.
@@ -2138,8 +2146,8 @@ mod tests {
             ],
         );
 
-        let mut dict = AttrNameMap::default();
-        dict.insert(Arc::new("a".to_string()));
+        let mut dict = AttrNameMap::PropertyKeys(NameList::default());
+        dict.insert(&ArcStr::from("a"));
         store.decode_with_count(&mut r, 1, dict.len()).unwrap();
 
         assert_eq!(
@@ -2191,14 +2199,14 @@ mod tests {
     #[test]
     fn minting_stops_at_the_id_space_rather_than_wrapping() {
         // Fill the dictionary to capacity, then ask for one more name.
-        let mut dict = AttrNameMap::default();
+        let mut dict = AttrNameMap::PropertyKeys(NameList::default());
         for i in 0..MAX_ATTRIBUTES {
-            dict.insert(Arc::new(format!("a{i}")));
+            dict.insert(&ArcStr::from(format!("a{i}")));
         }
         assert_eq!(dict.len(), MAX_ATTRIBUTES);
 
         let first = dict.get(0).cloned().expect("attribute 0 exists");
-        let overflow = Arc::new("one_too_many".to_string());
+        let overflow = ArcStr::from("one_too_many");
 
         assert_eq!(
             dict.get_or_create(&overflow),
@@ -2207,7 +2215,7 @@ mod tests {
              GraphContext_FindOrAddAttribute does"
         );
         // What the cap prevents, in the order it would go wrong without it:
-        // `self.vec.len() as u16` is ATTRIBUTE_ID_NONE at 65_535 entries — a real
+        // `len as u16` is ATTRIBUTE_ID_NONE at 65_535 entries — a real
         // name minted onto the reserved sentinel, which `decode_with_count` then
         // rejects on the wire — and 0 at 65_536, aliasing attribute 0 so that reads
         // of a long-established property return the new one's values. The guard
@@ -2223,7 +2231,7 @@ mod tests {
             "the refused name must not be resolvable to any id"
         );
 
-        dict.insert(Arc::clone(&overflow));
+        dict.insert(&overflow);
         assert_eq!(
             dict.len(),
             MAX_ATTRIBUTES,
@@ -2237,8 +2245,8 @@ mod tests {
         let mut r = span_stream(7, &[(0, Value::Int(10)), (5, Value::Int(20))]);
 
         // A dictionary holding a single name: id 0 is real, id 5 resolves to nothing.
-        let mut dict = AttrNameMap::default();
-        dict.insert(Arc::new("a".to_string()));
+        let mut dict = AttrNameMap::PropertyKeys(NameList::default());
+        dict.insert(&ArcStr::from("a"));
         store.decode_with_count(&mut r, 1, dict.len()).unwrap();
 
         assert_eq!(
@@ -2248,7 +2256,7 @@ mod tests {
         );
         assert_eq!(
             dict.get(0).cloned(),
-            Some(Arc::new("a".to_string())),
+            Some(ArcStr::from("a")),
             "and that id must be the one the dictionary resolves to a name"
         );
         assert_eq!(

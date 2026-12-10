@@ -1,7 +1,7 @@
 import FalkorIndexLayer.Meta
 import FalkorIndexLayer.Model
 /-
-# `Index` (`graph/src/index/mod.rs:875-2248`): metadata, RS spec lifecycle
+# `Index` (`graph/src/index/mod.rs`): metadata, RS spec lifecycle
 
 The RediSearch spec is abstract: `spec : Option Nat` is the handle identity
 (`None` = the former null), `rs` the list of fields registered on it. The FFI
@@ -14,9 +14,6 @@ open IndexLayer (Slots)
 /-- A field registered on the RS spec by `RediSearch_CreateField`. -/
 inductive RsKind
   | noneTag                          -- `NONE_INDEXABLE_FIELDS` (TAG, sep `\x01`, case-sensitive)
-  | rangeMain                        -- NUMERIC|GEO|TAG, sep `\x01`, case-sensitive
-  | numArr                           -- NUMERIC
-  | strArr                           -- TAG, sep `\x01`, case-sensitive
   | text (weight : Nat) (nostem phonetic : Bool)
   | vector (metric : Option String)  -- `none` = dimension 0, params not set
   deriving DecidableEq, Repr
@@ -38,52 +35,53 @@ structure Idx where
   language : Option String
   stopwords : Option (List String)
   /-- Gap closed 2026-10-20 (#3166): the stopword list the live RediSearch spec was
-  *created* with (`RediSearch_IndexOptionsSetStopwords`, `mod.rs:1119-1133`, read by
+  *created* with (`RediSearch_IndexOptionsSetStopwords`, `mod.rs`, read by
   `RediSearch_CreateIndex`). RediSearch fixes it at creation: `register_fields`
-  (`mod.rs:1181`) adds fields to the spec and never touches it. `none` = the
-  `SetStopwords(null, 0)` arm (`mod.rs:1132`), i.e. RediSearch's own default. -/
+  (`mod.rs`) adds fields to the spec and never touches it. `none` = the
+  `SetStopwords(null, 0)` arm (`mod.rs`), i.e. RediSearch's own default. -/
   rsStop : Option (List String) := none
 
 namespace Idx
 
-/-- `Default for Index` (`mod.rs:1013`). -/
+/-- `Default for Index` (`mod.rs`). -/
 def default (id : Nat) : Idx :=
   { id, spec := none, rs := [], fields := [], order := [], slots := ⟨id, 0, 0⟩,
     progress := 0, total := 0, language := none, stopwords := none }
 
-/-- `Index::id` (`mod.rs:1040`). -/
+/-- `Index::id` (`mod.rs`). -/
 def idOf (x : Idx) : Nat := x.id
-/-- `Index::bump_id` (`mod.rs:1049`), `g'` the next value of the static counter. -/
+/-- `Index::bump_id` (`mod.rs`), `g'` the next value of the static counter. -/
 def bumpId (x : Idx) (g' : Nat) : Idx := { x with id := g', slots := x.slots.bump g' }
-/-- `Index::clone_for_update` (`mod.rs:1068`): every component copied; `spec`
+/-- `Index::clone_for_update` (`mod.rs`): every component copied; `spec`
 and `pending_slots` are the *same* `Arc`s (shared, not copied). -/
 def cloneForUpdate (x : Idx) : Idx :=
   { id := x.id, spec := x.spec, rs := x.rs, fields := x.fields, order := x.order, slots := x.slots,
     progress := x.progress, total := x.total, language := x.language, stopwords := x.stopwords,
     rsStop := x.rsStop }
-/-- `has_rs_index` (`mod.rs:1088`). -/
+/-- `has_rs_index` (`mod.rs`). -/
 def hasRsIndex (x : Idx) : Bool := x.spec.isSome
-/-- `rs_ptr` (`mod.rs:1095`): `none` is the null pointer. -/
+/-- `rs_ptr` (`mod.rs`): `none` is the null pointer. -/
 def rsPtr (x : Idx) : Option Nat := x.spec
 
 def hasNul (s : String) : Bool := s.toList.contains (Char.ofNat 0)
 
-/-- `create_rs_index` (`mod.rs:1101`). Error order as in Rust: stopwords
-`CString::new` (1108), language `CString::new`/unsupported (1129-1133), label
-`CString::new` (1140). On success the spec is fresh and carries only
-`NONE_INDEXABLE_FIELDS` (1155-1163), and (#3166 gap) is created with the stopword
-list `stop` (`mod.rs:1119-1133`), recorded as `rsStop`. -/
+/-- `create_rs_index` (`mod.rs`). Error order as in Rust (#3274): stopwords
+`CString::new` (1113-1120), language `CString::new` (1127-1129), label
+`CString::new` (1130), all before the options block is allocated; then
+unsupported language (1156-1160). On success the spec is fresh and carries only
+`NONE_INDEXABLE_FIELDS` (1175-1186), and (#3166 gap) is created with the stopword
+list `stop` (`mod.rs`), recorded as `rsStop`. -/
 def createRsIndex (x : Idx) (label : String) (stop : Option (List String)) (lang : Option String)
     (langOk : String → Bool) (fresh : Nat) : Except String Idx :=
   if (stop.getD []).any hasNul then .error "nul" else
   match lang with
-  | some l => if hasNul l then .error "nul" else if !langOk l then .error s!"Language is not supported: {l}"
-              else if hasNul label then .error "nul"
+  | some l => if hasNul l then .error "nul" else if hasNul label then .error "nul"
+              else if !langOk l then .error s!"Language is not supported: {l}"
               else .ok { x with spec := some fresh, rs := [⟨"NONE_INDEXABLE_FIELDS", .noneTag⟩], rsStop := stop }
   | none => if hasNul label then .error "nul"
             else .ok { x with spec := some fresh, rs := [⟨"NONE_INDEXABLE_FIELDS", .noneTag⟩], rsStop := stop }
 
-/-- The metric match of `register_fields` (`mod.rs:1273-1286`). -/
+/-- The metric match of `register_fields` (`mod.rs`). -/
 def metricOf (sim : Option String) : Except String String :=
   match sim.getD "euclidean" with
   | "euclidean" => .ok "L2"
@@ -91,13 +89,12 @@ def metricOf (sim : Option String) : Except String String :=
   | "cosine" => .ok "COSINE"
   | o => .error s!"Unknown similarity function '{o}', expected 'euclidean', 'ip', or 'cosine'"
 
-/-- One iteration of `register_fields` (`mod.rs:1192-1344`). `tieredOk` is
+/-- One iteration of `register_fields` (`mod.rs`). `tieredOk` is
 the result of `VecSimTieredParams_Init` + `VectorFieldSetParams` (FFI). -/
 def registerOne (fo : Option TextOpts) (tieredOk : Bool) (f : Field) : Except String (List RsReg) :=
   match f.ty with
-  | .range =>
-    .ok ([⟨f.name, .rangeMain⟩] ++ (f.numArr.map (fun n => [⟨n, .numArr⟩])).getD [] ++
-         (f.strArr.map (fun n => [⟨n, .strArr⟩])).getD [])
+  -- #3751: the native index holds Range fields; RediSearch gets no schema for them.
+  | .range => .ok []
   | .fulltext =>
     let eo := fo.or f.options
     let w := (eo.bind (·.weight)).getD 1
@@ -124,14 +121,14 @@ def registerAll (fo : Option TextOpts) (tieredOk : Bool) : List Field → Except
 
 def allFieldsOf (m : AMap (List Field)) : List Field := m.flatMap (·.2)
 
-/-- `register_fields` (`mod.rs:1181`), applied to the spec. -/
+/-- `register_fields` (`mod.rs`), applied to the spec. -/
 def registerFields (x : Idx) (m : AMap (List Field)) (fo : Option TextOpts) (tieredOk : Bool) :
     Except String Idx :=
   match registerAll fo tieredOk (allFieldsOf m) with
   | .ok r => .ok { x with rs := x.rs ++ r }
   | .error e => .error e
 
-/-! Field-map operations (`mod.rs:1968-2077`). -/
+/-! Field-map operations (`mod.rs`). -/
 def getFields (x : Idx) (a : String) : Option (List Field) := x.fields.get a
 def containsField (x : Idx) (a : String) : Bool := (x.fields.get a).isSome
 def hasFieldWithType (x : Idx) (a : String) (t : IType) : Bool :=
@@ -158,23 +155,49 @@ def languageOf (x : Idx) : Option String := x.language
 def setLanguage (x : Idx) (l : Option String) : Idx := { x with language := l }
 def stopwordsOf (x : Idx) : Option (List String) := x.stopwords
 def setStopwords (x : Idx) (s : Option (List String)) : Idx := { x with stopwords := s }
-/-- `memory_usage` (`mod.rs:2205`); `mem` = `RediSearch_MemUsage` (FFI). -/
+/-- `memory_usage` (`mod.rs`); `mem` = `RediSearch_MemUsage` (FFI). -/
 def memoryUsage (x : Idx) (mem : Nat → Nat) : Nat := match x.spec with | none => 0 | some s => mem s
-/-- `index_count` (`mod.rs:2215`). -/
+/-- `index_count` (`mod.rs`). -/
 def indexCount (x : Idx) : Nat := (x.fields.map (·.2.length)).sum
 
-/-- The field `build_query_node` targets for attribute `a`:
-`self.fields.get(key).and_then(|f| f.first())` (`mod.rs:1397,1426,1484,1496,1554,1615`). -/
-def queryField (x : Idx) (a : String) : Option Field := (x.fields.get a).bind (·.head?)
+/-- `range_field` (`mod.rs`): the field every range-family query (`build_query_node`,
+`build_numeric_range_node`, `build_string_range_node`) targets for attribute `a`:
+`self.fields.get(key)?.iter().find(|field| field.ty == IndexType::Range)`. -/
+def queryField (x : Idx) (a : String) : Option Field :=
+  (x.fields.get a).bind (·.find? (·.ty == .range))
 
-/-- `recreate_index` (`mod.rs:2219`). -/
+/-- The queried field is always a Range field, whatever other fields `a` carries. -/
+theorem queryField_range (x : Idx) (a : String) (f : Field) (h : x.queryField a = some f) :
+    f.ty = .range := by
+  unfold queryField at h
+  cases hg : x.fields.get a with
+  | none => simp [hg] at h
+  | some fs =>
+    simp only [hg, Option.bind_some] at h
+    have := List.find?_some h
+    simpa using this
+
+/-- It is the first Range field among `a`'s fields; none only when `a` has none. -/
+theorem queryField_none (x : Idx) (a : String) :
+    x.queryField a = none ↔ ∀ fs, x.fields.get a = some fs → ∀ f ∈ fs, f.ty ≠ .range := by
+  unfold queryField
+  cases hg : x.fields.get a with
+  | none => simp
+  | some fs => simp [List.find?_eq_none]
+
+/-- `recreate_index` (`mod.rs`): drop this generation's spec reference (`spec = None`, so nothing is
+registered on it); only if some field is not Range (RediSearch holds Fulltext and Vector alone, #3751) create
+a fresh spec and register every field; then bump the generation either way. -/
 def recreateIndex (x : Idx) (label : String) (langOk : String → Bool) (tieredOk : Bool)
     (fresh g' : Nat) : Except String Idx :=
-  match createRsIndex { x with spec := none } label x.stopwords x.language langOk fresh with
-  | .error e => .error e
-  | .ok x2 => match registerFields x2 x2.fields none tieredOk with
+  let x0 : Idx := { x with spec := none, rs := [] }
+  if (allFieldsOf x0.fields).any (fun f => f.ty != .range) then
+    match createRsIndex x0 label x.stopwords x.language langOk fresh with
     | .error e => .error e
-    | .ok x3 => .ok (x3.bumpId g')
+    | .ok x2 => match registerFields x2 x2.fields none tieredOk with
+      | .error e => .error e
+      | .ok x3 => .ok (x3.bumpId g')
+  else .ok (x0.bumpId g')
 
 /-! ## Theorems -/
 
@@ -210,23 +233,23 @@ theorem createRsIndex_ok (x : Idx) (label : String) (stop : Option (List String)
   · split at h; · cases h
     cases h; simp
 
-theorem createRsIndex_lang_err (x : Idx) (label : String) (stop : Option (List String)) (l : String)
-    (langOk : String → Bool) (fresh : Nat) (h1 : (stop.getD []).any hasNul = false)
-    (h2 : hasNul l = false) (h3 : langOk l = false) :
+/-- What still holds on the new code: an unsupported language is reported when
+the stopwords, language and label are all NUL-free. -/
+theorem createRsIndex_lang_err_cleanLabel (x : Idx) (label : String) (stop : Option (List String))
+    (l : String) (langOk : String → Bool) (fresh : Nat) (h1 : (stop.getD []).any hasNul = false)
+    (h2 : hasNul l = false) (h4 : hasNul label = false) (h3 : langOk l = false) :
     createRsIndex x label stop (some l) langOk fresh = .error s!"Language is not supported: {l}" := by
-  simp [createRsIndex, h1, h2, h3]
+  simp [createRsIndex, h1, h2, h3, h4]
 
 theorem metricOf_ok (sim : Option String) (m : String) (h : metricOf sim = .ok m) :
     sim.getD "euclidean" ∈ ["euclidean", "ip", "cosine"] := by
   unfold metricOf at h; split at h <;> simp_all
 
-/-- `register_fields` on a Range field registers the main field and both array
-sub-fields — exactly the three RS fields `Model.Sub` (`main`, `numArr`, `strArr`)
-reads and writes. -/
+/-- `register_fields` registers **nothing** for a Range field (#3751): the native index holds it, and
+RediSearch gets no schema for it. -/
 theorem registerOne_range (fo : Option TextOpts) (tk : Bool) (n : String) (o : Option TextOpts) :
-    registerOne fo tk (Field.new n .range o) =
-      .ok [⟨n, .rangeMain⟩, ⟨n ++ ":numeric:arr", .numArr⟩, ⟨n ++ ":string:arr", .strArr⟩] := by
-  simp [registerOne, Field.new, makeArrNames]
+    registerOne fo tk (Field.new n .range o) = .ok [] := by
+  simp [registerOne, Field.new]
 
 /-- Fulltext: the per-call options win over the field's own, weight defaults to
 1, phonetic is on iff the code is not absent, empty or C's `"no"` (`phonetic_enabled`, #3514). -/
@@ -347,7 +370,7 @@ theorem insertField_inv (x : Idx) (a : String) (f : Field) (h : Inv x) : Inv (x.
   by_cases hs : a ∈ AMap.keys x.fields
   · have e1 : (x.insertField a f).order = x.order := by simp [insertField, hk.mpr hs]
     have e2 : AMap.keys (x.insertField a f).fields = AMap.keys x.fields := by
-      simp only [insertField]; rw [AMap.keys_upd, if_pos hs]
+      simp only [insertField]; rw [AMap.keys_upd, ite_eq_left hs]
     refine ⟨?_, ?_, fun b => ?_⟩
     · rw [e2]; exact h1
     · rw [e1]; exact h2
@@ -358,7 +381,7 @@ theorem insertField_inv (x : Idx) (a : String) (f : Field) (h : Inv x) : Inv (x.
       · exact absurd (hk.mp hh) hs
     have e1 : (x.insertField a f).order = x.order ++ [a] := by simp [insertField, hn]
     have e2 : AMap.keys (x.insertField a f).fields = AMap.keys x.fields ++ [a] := by
-      simp only [insertField]; rw [AMap.keys_upd, if_neg hs]
+      simp only [insertField]; rw [AMap.keys_upd, ite_eq_right hs]
     refine ⟨?_, ?_, fun b => ?_⟩
     · rw [e2]; exact List.nodup_append.mpr ⟨h1, by simp, by simp; intro y hy hya; subst hya; exact hs hy⟩
     · rw [e1]; exact List.nodup_append.mpr ⟨h2, by simp, by simp; intro y hy hya; subst hya; exact hs ((h3 y).mp hy)⟩
@@ -383,35 +406,80 @@ theorem retainFields_inv (x : Idx) (a : String) (t : IType) (h : Inv x) : Inv (x
   exact ⟨by simp only [retainFields]; rw [AMap.keys_modify]; exact h1, h2,
     fun b => by simp only [retainFields]; rw [AMap.keys_modify]; exact h3 b⟩
 
-/-- `recreate_index`: on success the spec is fresh, every current field is
-registered again, the metadata is unchanged and the generation is bumped (so
-stale populate workers bail: `Maintenance.bump_fresh`). -/
+/-- `recreate_index`, whatever the fields: the metadata is unchanged and the generation is bumped (so stale
+populate workers bail: `Maintenance.bump_fresh`). -/
 theorem recreateIndex_ok (x : Idx) (label : String) (langOk : String → Bool) (tk : Bool)
     (fresh g' : Nat) (y : Idx) (h : recreateIndex x label langOk tk fresh g' = .ok y) :
-    y.spec = some fresh ∧ y.fields = x.fields ∧ y.order = x.order ∧ y.id = g' ∧
-    y.slots = x.slots.bump g' ∧ ⟨"NONE_INDEXABLE_FIELDS", .noneTag⟩ ∈ y.rs ∧
-    ∀ f ∈ x.allFields, ∃ rf, registerOne none tk f = .ok rf ∧ ∀ g ∈ rf, g ∈ y.rs := by
+    y.fields = x.fields ∧ y.order = x.order ∧ y.id = g' ∧ y.slots = x.slots.bump g' ∧
+    ((allFieldsOf x.fields).any (fun f => f.ty != .range) = true →
+      y.spec = some fresh ∧ ⟨"NONE_INDEXABLE_FIELDS", .noneTag⟩ ∈ y.rs ∧
+      ∀ f ∈ x.allFields, ∃ rf, registerOne none tk f = .ok rf ∧ ∀ g ∈ rf, g ∈ y.rs) ∧
+    ((allFieldsOf x.fields).any (fun f => f.ty != .range) = false → y.spec = none ∧ y.rs = []) := by
   unfold recreateIndex at h
-  split at h
-  · cases h
-  · next x2 h2 =>
-    obtain ⟨s2, r2, f2, o2, sl2, -, -⟩ := createRsIndex_ok _ _ _ _ _ _ _ h2
+  by_cases hc : (allFieldsOf x.fields).any (fun f => f.ty != .range) = true
+  · simp only [hc, ite_true] at h
     split at h
     · cases h
-    · next x3 h3 =>
-      cases h
-      obtain ⟨s3, f3, o3, sl3, r3, a3⟩ := registerFields_ok _ _ _ _ _ h3
-      simp only at f2 o2 sl2
-      refine ⟨?_, ?_, ?_, rfl, ?_, ?_, ?_⟩
-      · simp only [bumpId]; rw [s3, s2]
-      · simp only [bumpId]; rw [f3, f2]
-      · simp only [bumpId]; rw [o3, o2]
-      · simp only [bumpId]; rw [sl3, sl2]
-      · simp only [bumpId]; exact r3 _ (by rw [r2]; simp)
-      · intro f hf
-        have : f ∈ allFieldsOf x2.fields := by rw [f2]; exact hf
-        obtain ⟨rf, h1, h2⟩ := a3 f this
-        exact ⟨rf, h1, fun g hg => by simp only [bumpId]; exact h2 g hg⟩
+    · next x2 h2 =>
+      obtain ⟨s2, r2, f2, o2, sl2, -, -⟩ := createRsIndex_ok _ _ _ _ _ _ _ h2
+      split at h
+      · cases h
+      · next x3 h3 =>
+        cases h
+        obtain ⟨s3, f3, o3, sl3, r3, a3⟩ := registerFields_ok _ _ _ _ _ h3
+        simp only at f2 o2 sl2
+        refine ⟨?_, ?_, rfl, ?_, fun _ => ⟨?_, ?_, ?_⟩, fun hf => absurd hc (by simp [hf])⟩
+        · simp only [bumpId]; rw [f3, f2]
+        · simp only [bumpId]; rw [o3, o2]
+        · simp only [bumpId]; rw [sl3, sl2]
+        · simp only [bumpId]; rw [s3, s2]
+        · simp only [bumpId]; exact r3 _ (by rw [r2]; simp)
+        · intro f hf
+          have : f ∈ allFieldsOf x2.fields := by rw [f2]; exact hf
+          obtain ⟨rf, h1, h2⟩ := a3 f this
+          exact ⟨rf, h1, fun g hg => by simp only [bumpId]; exact h2 g hg⟩
+  · have hc' : (allFieldsOf x.fields).any (fun f => f.ty != .range) = false := by simpa using hc
+    simp only [hc', Bool.false_eq_true, ite_false] at h
+    cases h
+    exact ⟨rfl, rfl, rfl, rfl, fun hh => absurd hh (by simp [hc']), fun _ => ⟨rfl, rfl⟩⟩
+
+/-- A label left with only Range fields gets no spec back from `recreate_index`. -/
+theorem recreateIndex_range_only (x : Idx) (label : String) (langOk : String → Bool) (tk : Bool)
+    (fresh g' : Nat) (h : ∀ f ∈ x.allFields, f.ty = .range) :
+    ∃ y, recreateIndex x label langOk tk fresh g' = .ok y ∧ y.spec = none := by
+  have hc : (allFieldsOf x.fields).any (fun f => f.ty != .range) = false := by
+    simp only [List.any_eq_false]; intro f hf; have := h f hf; simp [this]
+  simp [recreateIndex, hc, bumpId]
+
+/-! ### `has_redisearch_field` (#4133) -/
+
+/-- `has_redisearch_field`: some field is not `Range` (Fulltext or Vector: the fields
+RediSearch holds documents for; Range is the native index's). -/
+def hasRedisearchField (x : Idx) : Bool := x.fields.any (·.2.any (·.ty != .range))
+
+theorem hasRedisearchField_iff (x : Idx) :
+    x.hasRedisearchField = true ↔
+      ∃ p ∈ x.fields, ∃ f ∈ p.2, f.ty = .fulltext ∨ f.ty = .vector := by
+  simp only [hasRedisearchField, List.any_eq_true, bne_iff_ne, ne_eq]
+  constructor
+  · rintro ⟨p, hp, f, hf, ht⟩
+    exact ⟨p, hp, f, hf, by cases h : f.ty <;> simp_all⟩
+  · rintro ⟨p, hp, f, hf, ht⟩
+    exact ⟨p, hp, f, hf, by rcases ht with h | h <;> simp [h]⟩
+
+/-- A Fulltext field is a RediSearch field. -/
+theorem hasRedisearchField_of_fulltext (x : Idx) (h : x.hasFulltextField = true) :
+    x.hasRedisearchField = true := by
+  obtain ⟨p, hp, f, hf, ht⟩ := (hasFulltextField_iff x).1 h
+  exact (hasRedisearchField_iff x).2 ⟨p, hp, f, hf, .inl ht⟩
+
+/-- An index of Range fields only holds nothing in RediSearch. -/
+theorem hasRedisearchField_range_only (x : Idx) (h : ∀ p ∈ x.fields, ∀ f ∈ p.2, f.ty = .range) :
+    x.hasRedisearchField = false := by
+  cases e : x.hasRedisearchField
+  · rfl
+  · obtain ⟨p, hp, f, hf, ht⟩ := (hasRedisearchField_iff x).1 e
+    rw [h p hp f hf] at ht; simp at ht
 
 end Idx
 end IndexLayer.Meta

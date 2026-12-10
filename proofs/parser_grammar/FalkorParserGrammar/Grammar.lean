@@ -6,8 +6,8 @@ parser, one function per rule, over the same tokens and producing the same
 tree shapes as the Rust parser for the same meaning:
 
 * a run `a op b op c` of one left-associative operator is one n-ary node
-  `op[a,b,c]` (Rust flattens it, macro.rs:140; the evaluator folds left,
-  eval.rs:779-825), a change of operator nests on the left;
+  `op[a,b,c]` (Rust flattens it, macro.rs; the evaluator folds left,
+  eval.rs), a change of operator nests on the left;
 * a chain of comparisons `a < b <= c` is `a < b AND b <= c` (the chaining
   rule of the openCypher / Cypher manual), built as
   `And[c1, And[c2, ... ck]]`;
@@ -52,6 +52,13 @@ def addTok : Tok → Option Op
   | .plus => some .add | .dash => some .sub | _ => none
 def mulTok : Tok → Option Op
   | .star => some .mul | .slash => some .div | .percent => some .mod | _ => none
+
+/-- The tree of `- a`. The grammar's `-` applied to a numeric literal is that literal's
+negation; since #3437 the AST holds it as the negated constant (`-1` is `Constant(-1)`), which
+evaluates the same as `Negate(1)`. Any other operand stays under a `Negate`. -/
+def negTree : RT → RT
+  | .node (.int i) _ => lf (.int (-i))
+  | a => .node .neg [a]
 
 mutual
 
@@ -190,7 +197,7 @@ def unE : Nat → List Tok → Out
   | 0, _ => .fuel
   | n + 1, .dash :: r =>
     match nonArith n r with
-    | .ok a r' => .ok (.node .neg [a]) r'
+    | .ok a r' => .ok (negTree a) r'
     | o => o
   | n + 1, .plus :: r => nonArith n r
   | n + 1, ts => nonArith n ts

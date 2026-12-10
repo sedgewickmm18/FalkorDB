@@ -6,11 +6,11 @@ import OptimizerScan.IndexPipeline
 | here | there |
 | --- | --- |
 | `QNode`, `QRel`, `IRs` | `QueryNode`, `QueryRelationship`, the `IR` variants the pass matches |
-| `nAlias`/`nLabels`/`nIndexed`/`nMatch`/`nBuild` | `impl IndexSubject for Arc<QueryNode>` `utilize_index.rs:151-216` |
-| `eAlias`/`eLabels`/`eIndexed`/`eFunc`/`eMatch`/`eBuild` | `impl IndexSubject for Arc<QueryRelationship>` `utilize_index.rs:218-310` |
-| `endpointOK`, `edgeScanSel`, `edgeRefSel` | `EdgeByIndexScanOp::next` `runtime/ops/edge_by_index_scan.rs:330-380` (bound-endpoint filter), `CondTraverse` + `Filter` |
-| `distScan`, `pointSel` | `try_distance_index_scan` 421, `IndexQuery::Point` arm of `build_query_node` (`index/mod.rs:1545`) |
-| `extraLabels`, `scanRow`, `evalIQE` | `NodeByIndexScanOp::{new,next,evaluate_index_query}` `runtime/ops/node_by_index_scan.rs:56,293,98` |
+| `nAlias`/`nLabels`/`nIndexed`/`nMatch`/`nBuild` | `impl IndexSubject for Arc<QueryNode>` `utilize_index.rs` |
+| `eAlias`/`eLabels`/`eIndexed`/`eMatch`/`eBuild` | `impl IndexSubject for Arc<QueryRelationship>` `utilize_index.rs` |
+| `endpointOK`, `edgeScanSel`, `edgeRefSel` | `EdgeByIndexScanOp::next` `runtime/ops/edge_by_index_scan.rs` (bound-endpoint filter), `CondTraverse` + `Filter` |
+| `distScan`, `pointSel` | `try_distance_index_scan` 421 (generic over the subject since #2527: nodes and edges alike), `IndexQuery::Point` arm of `build_query_node` (`index/mod.rs`) |
+| `extraLabels`, `scanRow`, `evalIQE` | `NodeByIndexScanOp::{new,next,evaluate_index_query}` `runtime/ops/node_by_index_scan.rs` |
 -/
 namespace OptimizerScan.Index
 
@@ -48,8 +48,6 @@ def eAlias (r : QRel) : Nat := r.alias
 def eLabels (r : QRel) : List Nat := r.types
 /-- `graph.is_edge_indexed(type, attr, Range)`. -/
 def eIndexed (eidx : Nat → List Nat) (T' k : Nat) : Bool := k ∈ eidx T'
-/-- `try_func_scan` for edges: no `distance()` path. -/
-def eFunc (_r : QRel) : Option (QRel × Nat × IQ) := none
 def eMatch : IRs → Option (QRel × Bool)
   | .condTraverse r tr sib =>
     if r.types.length ≠ 1 then none
@@ -61,8 +59,8 @@ def eBuild (r : QRel) (q : IQ) (tr : Bool) : IRs := .edgeByIndexScan r q tr
 theorem subject_accessors (n : QNode) (r : QRel) (idx : Nat → List Nat) (L k : Nat) :
     nAlias n = n.alias ∧ nLabels n = n.labels ∧ (nIndexed idx L k = true ↔ k ∈ idx L) ∧
     eAlias r = r.alias ∧ eLabels r = r.types ∧ (eIndexed idx L k = true ↔ k ∈ idx L) ∧
-    eFunc r = none ∧ nBuild n L = IRs.nodeByIndexScan n L := by
-  refine ⟨rfl, rfl, by simp [nIndexed], rfl, rfl, by simp [eIndexed], rfl, rfl⟩
+    nBuild n L = IRs.nodeByIndexScan n L := by
+  refine ⟨rfl, rfl, by simp [nIndexed], rfl, rfl, by simp [eIndexed], rfl⟩
 
 
 /-- `match_scan_source` (node): a `NodeByLabelScan` with at least one label. -/
@@ -106,7 +104,7 @@ structure EdgeE where
   dst : Nat
   ent : Node
 
-/-- The bound-endpoint filter of `EdgeByIndexScanOp` (`edge_by_index_scan.rs:338-372`),
+/-- The bound-endpoint filter of `EdgeByIndexScanOp` (`edge_by_index_scan.rs`),
 which is also what `CondTraverse` enforces for bound endpoints. -/
 def endpointOK (bf bt : Option Nat) (tr same : Bool) (e : EdgeE) : Bool :=
   let ft := if tr then (e.dst, e.src) else (e.src, e.dst)
@@ -134,27 +132,29 @@ theorem edge_utilize_sound (eidx : Nat → List Nat) (opq : Nat → Node → Boo
     edgeScanSel eidx opq T' f bf bt tr same e = edgeRefSel eidx opq T' f bf bt tr same e := by
   simp only [edgeScanSel, edgeRefSel, utilize_sound eidx T' opq f hf e.ent he]
 
-/-! ## HISTORICAL: the inline-attribute path (`(n:L {k: v})`), removed by #2390 (d2c42e032)
+/-! ## No inline-attribute path (`(n:L {k: v})`)
 
-Until #2390 `try_index_rewrite` had a second path for patterns carrying inline attributes. #2390
-removed it (with `IndexSubject::inline_attrs`): the planner now lowers inline attributes to an
-`IR::Filter` and strips them from the pattern, so they reach the index through the filter path.
-Unchecked historical note: the removed inline rewrite (`get_inline_attr_index` 721,
-`needs_inline_post_filter` 897, `apply_inline_rewrite` 1038, all at a9377c636, the last revision that
-has them) was meant to be the same as `utilize` of the equivalent filter `n.k = v`. The theorem that
-stated this (`pre2390_applyInline_eq_utilize`) was deleted with the pre-#2390 model, so nothing in
-this project checks the claim any more; it is context only. -/
+`try_index_rewrite` has no second path for patterns carrying inline attributes: the planner lowers
+inline attributes to an `IR::Filter` and strips them from the pattern, so they reach the index
+through the filter path. Unchecked note: the old inline rewrite (`get_inline_attr_index`,
+`needs_inline_post_filter`, `apply_inline_rewrite`) was meant to be the same as `utilize` of the
+equivalent filter `n.k = v`; nothing in this project checks that claim, it is context only. -/
 
 /-! ## `distance()` scans -/
 
-/-- The comparison operator and which child holds `distance(...)`. -/
-def distScan (op : Op) (attrLeft : Bool) (lhsIsProp : Bool) (rhsIsProp : Bool) : Bool :=
+/-- The comparison operator and which child holds `distance(...)`. Since #2527 the scan is built
+for a node label and a relationship type alike (the edge `try_func_scan` returning `None` is gone),
+and the argument holding the property must be the subject's property itself (`bare_property_of ==
+Some(attr)`, flag `bare`): `distance(coalesce(n.loc, p), c)` is not pushed. -/
+def distScan (op : Op) (attrLeft : Bool) (lhsIsProp : Bool) (rhsIsProp : Bool) (bare : Bool) : Bool :=
   (match op with
    | .lt | .le => attrLeft
    | .gt | .ge => !attrLeft
    | .eq => false) &&
   -- exactly one argument of `distance` contains a property (`(Some, None) | (None, Some)`)
-  (lhsIsProp != rhsIsProp)
+  (lhsIsProp != rhsIsProp) &&
+  -- and that argument is the bare property `n.attr` / `r.attr`
+  bare
 
 /-- Semantics of the pushed filter `distance(n.k, p) op r` (or flipped): only
 `<`/`<=` with distance on the small side reach here. -/
@@ -165,15 +165,16 @@ def distHolds (op : Op) (attrLeft : Bool) (d r : Int) : Bool :=
   | _, _ => false
 
 /-- `IndexQuery::Point` against RediSearch's GEO radius filter (inclusive
-radius). `geoHit` is RS's answer; completeness is the documented contract,
-which fails beyond |lat| > 85.05 (index_layer bug 12). -/
+radius). `geoHit` is RS's answer; completeness is the documented contract. Since #2527 the radius
+handed to RS is widened by a slack (`search_radius`), and a circle reaching past RS's ±85.05°
+latitude limit is not sent to the index (`serves_radius`, ops_traverse `canUse_pt`). -/
 def pointSel (geoHit : Bool) (holds : Bool) : Bool := geoHit && holds
 
 /-- **PROVEN**: every accepted `distance` shape implies `d ≤ r`, so with a
 complete GEO filter (`d ≤ r → geoHit`) and the Filter kept above (the attribute
 side is a `FuncInvocation`, so `needs_post_filter` is true), the scan selects
 exactly the rows the Filter selects. -/
-theorem distance_sound (op : Op) (al lp rp : Bool) (h : distScan op al lp rp = true) (d r : Int)
+theorem distance_sound (op : Op) (al lp rp bare : Bool) (h : distScan op al lp rp bare = true) (d r : Int)
     (geoHit : Bool) (hcomplete : d ≤ r → geoHit = true) :
     pointSel geoHit (distHolds op al d r) = distHolds op al d r := by
   cases hh : distHolds op al d r
@@ -182,20 +183,27 @@ theorem distance_sound (op : Op) (al lp rp : Bool) (h : distScan op al lp rp = t
       cases op <;> cases al <;> simp [distHolds] at hh <;> omega
     simp [pointSel, hcomplete this]
 
-theorem distScan_shapes (op : Op) (al lp rp : Bool) (h : distScan op al lp rp = true) :
+theorem distScan_shapes (op : Op) (al lp rp bare : Bool) (h : distScan op al lp rp bare = true) :
     (op = .lt ∨ op = .le) ∧ al = true ∨ (op = .gt ∨ op = .ge) ∧ al = false := by
   cases op <;> cases al <;> simp_all [distScan]
+
+/-- **PROVEN** (#2527): a `distance()` whose property argument is an expression over the property
+(not the bare `n.attr`) is never pushed: the index holds only the property, so rows near the centre
+through the expression (or with no property) would be lost. -/
+theorem distScan_bare (op : Op) (al lp rp bare : Bool) (h : distScan op al lp rp bare = true) :
+    bare = true ∧ lp ≠ rp := by
+  cases op <;> cases al <;> cases lp <;> cases rp <;> simp_all [distScan]
 
 /-- The Filter is always kept: the attribute side is a function call. -/
 theorem distance_keeps_filter (t : T) : nonIdxT (.abs t) = true := rfl
 
 /-! ## `NodeByIndexScanOp` -/
 
-/-- `NodeByIndexScanOp::new` (`node_by_index_scan.rs:66-70`). -/
+/-- `NodeByIndexScanOp::new` (`node_by_index_scan.rs`). -/
 def extraLabels (ls : List Nat) : Option (List Nat) := if ls.length > 1 then some ls.tail else none
 
 /-- `evaluate_index_query` with its error: `InList` over a non-list value is
-`Err("IN operator requires a list")` (`node_by_index_scan.rs:241`). -/
+`Err("IN operator requires a list")` (`node_by_index_scan.rs`). -/
 def evalIQE (q : IQ) : Except String Q :=
   match q with
   | .inList _ (.term t) => match evalC t with
@@ -203,11 +211,12 @@ def evalIQE (q : IQ) : Except String Q :=
     | _ => .error "IN operator requires a list"
   | _ => .ok (evalIQ q)
 
-/-- One input row of `NodeByIndexScanOp::next` (`node_by_index_scan.rs:308-335`):
-index when `can_utilize_index`, else `get_nodes(labels)`, then the extra labels. -/
+/-- One input row of `NodeByIndexScanOp::next` (`node_by_index_scan.rs`):
+the index when `can_utilize_index`, else `get_nodes(labels)` keeping the nodes the query holds on
+(`node_holds`), then the extra labels. -/
 def scanRow (idx : Nat → List Nat) (ls : List Nat) (L : Nat) (q : IQ) (n : Node) : Bool :=
   let qv := evalIQ q
-  (if canUtilize qv then idxSel idx L qv n else hasAll ls n) &&
+  (if canUtilize qv then idxSel idx L qv n else hasAll ls n && qholds qv n) &&
   (match extraLabels ls with | some ex => ex.all (· ∈ n.labels) | none => true)
 
 theorem extraLabels_spec (L : Nat) (rest : List Nat) :
@@ -254,8 +263,21 @@ theorem isIndexable_spec (v : V) :
     isIndexable v = match v with | .i x => !lossy x | .date _ | .arr _ => false | _ => true := by
   cases v <;> rfl
 
-/-- #2383: the runtime keeps an `IN` list whole, filtered to its scalar members. -/
+/-- #2383: the runtime keeps an `IN` list whole; a member no index kind holds (a date, a list) keeps
+it whole for the scan to check, otherwise only its scalar members reach the index. -/
 theorem evalIQ_inList (k : Nat) (r : R) :
-    evalIQ (.inList k r) = .inList k ((listVals r).filter isPrim) := rfl
+    evalIQ (.inList k r) = .inList k (inListItems (listVals r)) := rfl
+
+/-- A list with a member no kind holds is kept whole, so `can_utilize_index` refuses it and the
+fallback scan's `holds` checks every member (a date, which an index lookup would silently drop). -/
+theorem inListItems_unservable (vs : List V) (d : V) (hd : d ∈ vs) (hp : isPrim d = false)
+    (hn : d ≠ V.null) : inListItems vs = vs := by
+  have : (vs.any (fun v => !isPrim v && v != V.null)) = true :=
+    List.any_eq_true.mpr ⟨d, hd, by simp [hp, hn]⟩
+  simp [inListItems, this]
+
+theorem canUtilize_inList_date (k : Nat) (ts : Nat) :
+    canUtilize (.inList k [.i 1, .date ts]) = false := by
+  simp [canUtilize, isIndexable]
 
 end OptimizerScan.Index

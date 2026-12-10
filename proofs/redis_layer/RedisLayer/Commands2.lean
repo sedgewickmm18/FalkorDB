@@ -1,21 +1,9 @@
 import RedisLayer.Commands
 import RedisLayer.ModuleInit
 import RedisLayer.Telemetry
+import RedisLayer.GraphCore
 /-!
 # Constraint, record, copy, bulk and config-get handlers (`src/commands/*.rs`, `origin/main`)
-
-| here | there |
-| --- | --- |
-| `validIdent`              | `constraint.rs` `is_valid_identifier` `:19` |
-| `consArgs`, `string2ll`   | `graph_constraint` `:384`, argument parsing `:388-475`; `parse_integer` = `RedisModule_StringToLongLong` = Redis `string2ll` (util.c) |
-| `registerSchema`          | `register_constraint_schema` `:63` |
-| `findStatus`              | `find_status` `:82` |
-| `settle`, `attempt`       | `settle_constraint` `:178`, `attempt_settle` `:284` |
-| `applyCons`, `consWorker` | `apply_constraint` `:599`; `graph_constraint` pool path `:547-585` (#3819) |
-| `recordShape`             | `record.rs` `record_mut` `:44`, `graph_record` `:173` |
-| `copyOut`                 | `copy.rs` `graph_copy` `:27` (`pipe`/`fork`/`_exit`/`waitpid` are libc, AXIOMATISED) |
-| `bulkFlow`, `heldReplicate`, `maybeYield`, `publishOps`, `edgeRecords` | `bulk_insert.rs` `:218-1045` |
-| `getNames`, `getOne`, `asI64`, `asU64` | `config_cmd.rs` `config_get_one` `:57`, `ConfigValue::as_i64/as_u64` `:294-306` |
 -/
 namespace RedisLayer.Commands
 
@@ -182,12 +170,14 @@ theorem findStatus_none {C S} (m : C → Bool) (st : C → S) (cs : List C) (h :
 
 /-- `WriteAbort` as the settle loop sees it (`WriteSlotBusy` is gone since #3657); `invalid` is
 `WriteAbort::Invalid` (#2846) and `stale` is `WriteAbort::Stale`: the two refusals of
-`MvccGraph::commit`, passed on by `?` through `From<CommitError>`. -/
-inductive Abort | paused | unregistered | notMaster | invalid | stale
+`MvccGraph::commit`, passed on by `?` through `From<CommitError>`. `needsWriteLock` (#4133) is
+`WriteAbort::NeedsWriteLock`, a concurrent writer's refusal: `attempt_settle` holds the write
+lock and never meets it, but `settle_constraint` retries it like `stale`. -/
+inductive Abort | paused | unregistered | notMaster | invalid | stale | needsWriteLock
   deriving DecidableEq, Repr
 
 /-- `attempt_settle`'s outcome given: nothing pending, the upgrade result, and `commit`'s
-refusal if any (constraint.rs:329, `tg.graph.commit(g_arc)?`). The closure forks under the write
+refusal if any (constraint.rs, `tg.graph.commit(g_arc)?`). The closure forks under the write
 lock, so its version is current: `commit` cannot report `stale` here
 (`QuerySession.current_kept`), but the mapping is total. -/
 def attempt (nothingPending : Bool) (upgrade : Option Abort) (commit : Option Abort := none) :
@@ -200,7 +190,7 @@ def attempt (nothingPending : Bool) (upgrade : Option Abort) (commit : Option Ab
 theorem attempt_nothing (u c : Option Abort) : attempt true u c = none := rfl
 theorem attempt_ok : attempt false none none = none := rfl
 theorem attempt_upgrade_fail (a : Abort) (c : Option Abort) : attempt false (some a) c = some a := rfl
-/-- A refused version is reported as `Invalid`, not flattened to a transient (constraint.rs:316-329: the comment on the mapping, then the `?`):
+/-- A refused version is reported as `Invalid`, not flattened to a transient (constraint.rs: the comment on the mapping, then the `?`):
 the retry loop must not spend its whole budget on a permanent engine fault. -/
 theorem attempt_invalid : attempt false none (some .invalid) = some .invalid := rfl
 theorem attempt_stale : attempt false none (some .stale) = some .stale := rfl
@@ -212,9 +202,9 @@ def settle : List (Option Abort) → Nat → Nat × Bool
   | o :: os, budget =>
     match o with
     | none => (1, true)
-    | some .paused | some .stale =>   -- transient (constraint.rs:215-218)
+    | some .paused | some .stale | some .needsWriteLock =>   -- transient (constraint.rs)
       if budget = 0 then (1, false) else let r := settle os (budget - 1); (r.1 + 1, r.2)
-    | some _ => (1, false)   -- unregistered, notMaster, invalid (constraint.rs:254-265): break
+    | some _ => (1, false)   -- unregistered, notMaster, invalid (constraint.rs): break
 
 /-- The loop never makes more than `budget + 1` attempts. -/
 theorem settle_bounded (os : List (Option Abort)) (b : Nat) : (settle os b).1 ≤ b + 1 := by
@@ -230,7 +220,15 @@ theorem settle_bounded (os : List (Option Abort)) (b : Nat) : (settle os b).1 �
     · split
       · simp
       · have := ih (b - 1); simp; omega
+    · split
+      · simp
+      · have := ih (b - 1); simp; omega
     · simp
+
+/-- `NeedsWriteLock` is retried like a stale version (#4133). -/
+theorem settle_needsWriteLock_retries (os : List (Option Abort)) (b : Nat) :
+    settle (some .needsWriteLock :: os) (b + 1) = ((settle os b).1 + 1, (settle os b).2) := by
+  simp [settle]
 
 /-- A stale version is retried like a pause, never reported as settled. -/
 theorem settle_stale_retries (os : List (Option Abort)) (b : Nat) :
@@ -243,7 +241,7 @@ theorem settle_permanent (os : List (Option Abort)) (b : Nat) :
     settle (some .invalid :: os) b = (1, false) :=
   ⟨rfl, rfl, rfl⟩
 
-/-! ### Applying (`apply_constraint` :599, the pool path of `graph_constraint` :547-585, #3819) -/
+/-! ### Applying (`apply_constraint` , the pool path of `graph_constraint` , #3819) -/
 
 /-- What `apply_constraint` does: its reply (`PENDING`/`OK` or an error message), whether it
 spawns the validation thread, and whether it announces (replicates a `GRAPH.EFFECT`). -/
@@ -383,7 +381,7 @@ theorem sync_is_yield_without_yields (n r : List Nat) :
       have h2 : noYield BOp.yield = false := rfl
       simp [List.filter, h1, h2]
   unfold processTokens
-  simp only [Bool.false_eq_true, if_false, if_true, List.filter_append]
+  simp only [Bool.false_eq_true, ite_false, ite_true, List.filter_append]
   rw [← h BOp.node n (fun t => by simp), ← h BOp.edge r (fun t => by simp)]
   rfl
 
@@ -396,12 +394,33 @@ def heldReplicate (argv : List String) : Option (String × List String) :=
 theorem heldReplicate_verbatim (c : String) (rest : List String) :
     heldReplicate (c :: rest) = some (c, rest) := rfl
 
+/-- `HeldArgs::rekey` (#3863): argument 1 (the graph key) is replaced by `key`. -/
+def heldRekey (argv : List String) (key : String) : List String :=
+  match argv with
+  | c :: _ :: rest => c :: key :: rest
+  | _ => argv
+
+/-- The worker's replicated vector: rekeyed only when `key_of_write`'s `live`
+differs from the `admitted` key. -/
+def bulkArgv (admitted live : String) (argv : List String) : List String :=
+  if live ≠ admitted then heldRekey argv live else argv
+
+/-- Not renamed: the client's own arguments, verbatim (as before #3863). -/
+theorem bulkArgv_admitted (a : String) (argv : List String) : bulkArgv a a argv = argv := by
+  simp [bulkArgv]
+
+/-- Renamed: the batch reaches the replica under the key the graph lives at now, the rest of
+the arguments unchanged. -/
+theorem bulkArgv_renamed (a l c k : String) (rest : List String) :
+    heldReplicate (bulkArgv a l (c :: k :: rest)) = some (c, (if l ≠ a then l else k) :: rest) := by
+  unfold bulkArgv; by_cases h : l ≠ a <;> simp [h, heldRekey, heldReplicate]
+
 /-- The publish step of `graph_bulk_insert` (`g.commit_index_docs(&mut docs)`, :830 / :952;
 `BulkIndexDocs::publish` before #3307): bulk only adds, so `node_removes`/`edge_removes` are
-empty and `commit_index_docs` (graph.rs:3785, `GQ.commitIndexDocs` in proofs/graph_queries)
+empty and `commit_index_docs` (graph.rs, `GQ.commitIndexDocs` in proofs/graph_queries)
 applies the native index's remainder, then commits each non-empty RediSearch batch.
 Each token already applied its native changes (`apply_index_writes` in
-`process_node_token` :405 / `process_edge_token` :480). -/
+`process_node_token`  / `process_edge_token` ). -/
 def publishOps (nodesEmpty edgesEmpty : Bool) : List String :=
   ["apply_index_writes"] ++
   (if nodesEmpty then [] else ["commit_index"]) ++
@@ -418,11 +437,41 @@ theorem edgeRecords_bound (r : Nat) (rs : List (List (Option Nat))) (out : List 
   unfold edgeRecords at h; split at h; · simp at h
   · cases h; simp; omega
 
-/-- `discard_created_graph`: stream then key. -/
-def discardOps (name : List Char) : List String := ["DEL " ++ String.ofList (Telemetry.streamName name), "delete key"]
+/-- `discard_created_graph`: stream then key. Since #3863 the key deleted is `live`, the one
+`key_of_write` finds holding the graph; the stream stays named after C's `name`. -/
+def discardOps (name live : List Char) : List String :=
+  ["DEL " ++ String.ofList (Telemetry.streamName name), "delete key " ++ String.ofList live]
 
-theorem discardOps_stream_first (n : List Char) :
-    (discardOps n).head? = some ("DEL " ++ String.ofList (Telemetry.streamName n)) := rfl
+/-- `discard_created_graph` (#3863): `key_of_write` first; `Err` deletes nothing. -/
+def discardCreated (main : Bool) (ks : List Char → Option Nat) (reg : GraphCore.Reg) (g : Nat)
+    (name : List Char) : List String :=
+  match GraphCore.keyOfWrite main ks reg g name with
+  | some live => discardOps name live
+  | none => []
+
+theorem discardOps_stream_first (n l : List Char) :
+    (discardOps n l).head? = some ("DEL " ++ String.ofList (Telemetry.streamName n)) := rfl
+
+/-- Inline (main thread): the addressed key, as before #3863. -/
+theorem discardCreated_main (ks : List Char → Option Nat) (reg : GraphCore.Reg) (g : Nat) (n : List Char) :
+    discardCreated true ks reg g n = discardOps n n := by
+  simp [discardCreated, GraphCore.keyOfWrite_main]
+
+/-- Worker, graph still at its key: that key. -/
+theorem discardCreated_admitted (m : Bool) (ks : List Char → Option Nat) (reg : GraphCore.Reg) (g : Nat)
+    (n : List Char) (h : ks n = some g) : discardCreated m ks reg g n = discardOps n n := by
+  simp [discardCreated, GraphCore.keyOfWrite_admitted m ks reg g n h]
+
+/-- Worker, graph renamed: the renamed key is deleted, not whatever now sits at the old one. -/
+theorem discardCreated_renamed (ks : List Char → Option Nat) (reg : GraphCore.Reg) (g : Nat) (n r : List Char)
+    (ha : ks n ≠ some g) (hr : reg.find? (·.2 = g) = some (r, g)) (hn : ks r = some g) :
+    discardCreated false ks reg g n = discardOps n r := by
+  simp [discardCreated, GraphCore.keyOfWrite_renamed ks reg g n r ha hr hn]
+
+/-- Worker, no key holds the graph (flushed, deleted, moved): nothing is deleted. -/
+theorem discardCreated_unheld (ks : List Char → Option Nat) (reg : GraphCore.Reg) (g : Nat) (n : List Char)
+    (hu : '\uFFFD' ∉ n) (h : ∀ k, ks k ≠ some g) : discardCreated false ks reg g n = [] := by
+  simp [discardCreated, GraphCore.keyOfWrite_unheld ks reg g n hu h]
 theorem maybeYield_null : maybeYield true = [] := rfl
 theorem publishOps_empty : publishOps true true = ["apply_index_writes"] := rfl
 /-- Nothing collected: no RediSearch indexer is called. -/
@@ -432,13 +481,16 @@ theorem publishOps_nonempty (a b : Bool) :
     ("commit_index" ∈ publishOps a b ↔ a = false) ∧ ("commit_edge_index" ∈ publishOps a b ↔ b = false) := by
   cases a <;> cases b <;> decide
 
-/-- `graph_bulk_insert` outcome (inline path, bulk_insert.rs:828-832; deferred path :964-975): since #2846 the version is
+/-- `graph_bulk_insert` outcome (inline path, bulk_insert.rs; deferred path :964-975): since #2846 the version is
 validated *before* the index documents are published, then committed; a refusal of
 either joins the token error, so a failed `BEGIN` load removes the graph it created
 and no RediSearch document outlives the discarded fork. -/
-def bulkFlow (begin ok : Bool) (valid : Bool := true) : List String :=
-  if ok && valid then ["validate", "publish", "commit", "replicate", "reply"]
-  else (if ok then ["validate"] else []) ++
+/- `keyed` (#3863): the worker's `key_of_write`, asked after escalation and before
+`validate`; `false` = `Err`, the batch is refused. The inline path is on the main thread, where
+`key_of_write` always answers (`GraphCore.keyOfWrite_main`), so it is `true` there. -/
+def bulkFlow (begin ok : Bool) (valid : Bool := true) (keyed : Bool := true) : List String :=
+  if ok && keyed && valid then ["validate", "publish", "commit", "replicate", "reply"]
+  else (if ok && keyed then ["validate"] else []) ++
     ((if begin then ["discard"] else []) ++ ["error"])
 
 theorem bulk_begin_failure_discards : "discard" ∈ bulkFlow true false := by decide
@@ -450,6 +502,60 @@ theorem bulk_invalid_discards : "discard" ∈ bulkFlow true true false ∧ "publ
 /-- Documents are published only after validation and before the commit. -/
 theorem bulk_publish_after_validate :
     bulkFlow true true true = ["validate", "publish", "commit", "replicate", "reply"] := rfl
+/-- #3863: a batch whose graph no key holds any more publishes, commits and replicates
+nothing; a `BEGIN` still runs its (then empty, `discardCreated_unheld`) cleanup. -/
+theorem bulk_unkeyed_refused (b v : Bool) :
+    "publish" ∉ bulkFlow b true v false ∧ "commit" ∉ bulkFlow b true v false ∧
+    "replicate" ∉ bulkFlow b true v false ∧ "error" ∈ bulkFlow b true v false := by
+  cases b <;> cases v <;> decide
+/-- The worker's `keyed` is `key_of_write`'s answer: a flushed/deleted graph is refused. -/
+theorem bulk_flushed_refused (ks : List Char → Option Nat) (reg : GraphCore.Reg) (g : Nat) (a : List Char)
+    (b v : Bool) (hu : '\uFFFD' ∉ a) (h : ∀ k, ks k ≠ some g) :
+    bulkFlow b true v (GraphCore.keyOfWrite false ks reg g a).isSome = (if b then ["discard"] else []) ++ ["error"] := by
+  rw [GraphCore.keyOfWrite_unheld ks reg g a hu h]; cases b <;> cases v <;> rfl
+
+/-- `graph_bulk_insert`'s worker as a concurrent writer (#4133): a batch that staged no RediSearch
+document (`upgrade_to_write(fork, !docs.is_empty())` on a graph with no Fulltext or Vector index)
+publishes through `publish_concurrent`: `authorize_write` (`auth`), `key_of_write` (`keyed`),
+then `apply_index_writes` (native only: there is no RediSearch document) and `commit_concurrent`,
+which refuses a stale version (`stale`: rerun, `none`) and validates (`valid`), then replicate.
+`rs`: the graph has a Fulltext or Vector index at the publish, which `publish_concurrent` refuses
+after `auth` and before `key_of_write` (`NeedsWriteLock`: rerun, `none`).
+A refusal joins the token error, as on the locked path (`bulkFlow`). -/
+def bulkFlowConc (begin ok auth keyed stale valid : Bool) (rs : Bool := false) : Option (List String) :=
+  if ok && auth && rs then none
+  else if ok && auth && keyed && stale then none
+  else some (if ok && auth && keyed && valid then ["apply_index_writes", "commit", "replicate", "reply"]
+    else (if begin then ["discard"] else []) ++ ["error"])
+
+/-- A stale concurrent publish publishes nothing and builds the batch again (`rerun_as_writer`). -/
+theorem bulkConc_stale_reruns (b v : Bool) : bulkFlowConc b true true true true v = none := rfl
+
+/-- A Fulltext or Vector index at the publish (#4133, `NeedsWriteLock`) publishes nothing and
+builds the batch again, whatever the key and the stale check say. -/
+theorem bulkConc_rs_reruns (b k st v : Bool) : bulkFlowConc b true true k st v true = none := by
+  simp [bulkFlowConc]
+
+/-- **The concurrent publish answers as the locked one**: when not stale, it replicates exactly
+when `bulkFlow` (with `keyed` the authorization and the key both found) does, and a `BEGIN` that
+fails discards its graph exactly when `bulkFlow` does. -/
+theorem bulkConc_same_as_locked (b ok a k v : Bool) (l : List String)
+    (h : bulkFlowConc b ok a k false v = some l) :
+    ("replicate" ∈ l ↔ "replicate" ∈ bulkFlow b ok v (a && k)) ∧
+    ("discard" ∈ l ↔ "discard" ∈ bulkFlow b ok v (a && k)) ∧
+    ("error" ∈ l ↔ "error" ∈ bulkFlow b ok v (a && k)) := by
+  cases b <;> cases ok <;> cases a <;> cases k <;> cases v <;> simp [bulkFlowConc] at h <;> subst h <;> decide
+
+/-- No RediSearch indexer is called on the concurrent path. -/
+theorem bulkConc_no_indexer (b ok a k st v : Bool) (l : List String) (h : bulkFlowConc b ok a k st v = some l) :
+    "commit_index" ∉ l ∧ "commit_edge_index" ∉ l := by
+  cases b <;> cases ok <;> cases a <;> cases k <;> cases st <;> cases v <;> simp [bulkFlowConc] at h <;> subst h <;> decide
+
+/-- The same with any `rs`. -/
+theorem bulkConc_no_indexer_rs (b ok a k st v rs : Bool) (l : List String)
+    (h : bulkFlowConc b ok a k st v rs = some l) : "commit_index" ∉ l ∧ "commit_edge_index" ∉ l := by
+  cases b <;> cases ok <;> cases a <;> cases k <;> cases st <;> cases v <;> cases rs <;>
+    simp [bulkFlowConc] at h <;> subst h <;> decide
 
 /-! ## GRAPH.CONFIG GET (`config_get_one`) -/
 

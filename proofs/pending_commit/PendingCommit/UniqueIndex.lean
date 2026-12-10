@@ -1,31 +1,24 @@
 import PendingCommit.PendingCommitOp
 /-
-# UNIQUE constraints enforced by index lookup (#3334, #3547/#2386; pending.rs:61-290 `unique_violated` and helpers, :1580-1700 constraint checks)
+# UNIQUE constraints enforced by index lookup (#3547/#2386; pending.rs `unique_violated`, `check_node_constraint`, `check_edge_constraint`)
 
-Before #3334 (fixing #3330) a UNIQUE check scanned the whole label (type) once per
-affected member: `PC.check` / `PC.scan_ok` / `PC.check_spec` (kept as the reference
-"label-scan spec"). Now `unique_violated` (:217) gathers the members' composite keys
+A UNIQUE check no longer scans the whole label (type) once per
+affected member (`PC.check` / `PC.scan_ok` / `PC.check_spec` are kept as the reference
+"label-scan spec"); `unique_violated` gathers the members' composite keys
 (an early `true` on two members sharing one), then looks each key up through an index and
-re-verifies every candidate against the graph. Since #3547 the index is abstracted by two
+re-verifies every candidate against the graph. The index is abstracted by two
 closures: `query_for(values) -> Option<Q>` gives the lookup for one member (or `None`: the
 index cannot answer for it) and `lookup(Q)` runs one. `use_index` starts `true`; one member
 for which `query_for` is `None` sends the whole set to the label scan, and the lookups
-gathered so far are dropped (none runs). The RediSearch `query_for` is
-`redisearch_unique_query` (:174); the native one is `native_unique_query`
-(index/falkordb/unique.rs), which this project does not model.
-
-| Lean | Rust |
-| --- | --- |
-| `EV`, `exactLookup`, `exactLookup_spec` | `is_value_valid_for_index_lookup` (:160) |
-| `gather` | the member loop of `unique_violated` (:235-262): `keys`, `lookups`, `use_index` |
-| `uniqueViolated` | `unique_violated` (:217) |
-| `checkMandatory`, `checkUnique`, `checkNode2`, `checkEdge2` | `check_node_constraint` (:1580), `check_edge_constraint` (:1672) |
-| `UniqueQuery.lean`: `Query`, `redisearchQuery` | `redisearch_unique_query` (:174) |
+gathered so far are dropped (none runs). Since #3751 the pair is the native index's
+(`native_unique_query` + `ReadOnce::candidates`, index/falkordb/unique.rs, modelled in proofs/native_index,
+which imports this project): the RediSearch `redisearch_unique_query` path is gone from the Rust, and so
+is its model (`UniqueQuery.lean`).
 
 Modelling:
 * Values are an abstract type `V` with decidable equality; `attr e q = none` is an absent
   or `Null` property (both filtered by Rust before keying). The composite key of `e` is
-  `key e = props.mapM (attr e)`: `Graph::build_composite_key` (graph.rs:4772) returns the
+  `key e = props.mapM (attr e)`: `Graph::build_composite_key` (graph.rs) returns the
   empty byte string iff a property is null/absent, and otherwise the `Debug` rendering of
   each value followed by `'|'`. Key equality is therefore equality of the derived `Debug`
   renderings, and `V` is to be read as the set of those renderings (`V` equality = key
@@ -33,8 +26,8 @@ Modelling:
   hold except for floating-point NaN: every NaN, whatever its payload or sign, renders as
   `NaN`, so two distinct NaN bit patterns share a key (`0.0` and `-0.0` render differently,
   as `Int(1)` and `Float(1.0)` do). With `V` read as renderings this is exactly Rust's
-  behaviour (two NaN-valued members count as sharing a key; `is_value_valid_for_index_lookup`
-  also sends NaN to the scan); the theorems say nothing about a finer notion of value
+  behaviour (two NaN-valued members count as sharing a key; the native lookup declines NaN too, so
+  it goes to the scan); the theorems say nothing about a finer notion of value
   equality. Strings render quoted and escaped. With `props = []` both sides degenerate the
   same way (`some []` / `b""`).
 * `FxHashSet`/`Vec` are lists; `RoaringTreemap` iteration is a duplicate-free list.
@@ -42,9 +35,12 @@ Modelling:
   theorems that compare with a specification take, as explicit hypotheses, the contract the
   Rust doc comment states: a lookup only has to return a superset (`hIdx`: for a query the
   member's key gets, every live candidate *not* written in this commit carrying that key is
-  returned), and the scan lists every live candidate (`hScan`). `UniqueQuery.lean`
-  discharges `hIdx` for RediSearch from the Equal-exactness of the index alone; the native
-  lookup's `hIdx` is the undischarged hypothesis (unique.rs).
+  returned), and the scan lists every live candidate (`hScan`). Neither is discharged here (this project
+  cannot import `native_index`); the final theorems for the Rust fns `check_node_constraint` /
+  `check_edge_constraint` are in `proofs/native_index` (`UniqueCheck.lean`), over the real model of the
+  native pair. They show `hIdx` as stated is false of the stateful `ReadOnce::candidates` (a skipped
+  repeat returns nothing) and replace it by the cover theorem `readRows_cover`; what remains as store
+  invariants are the column's and the label matrix's / tensor's coverage of the live members.
 
 Results:
 * `uniqueViolated_spec` — `unique_violated` is `true` iff two members share a full key,
@@ -58,35 +54,6 @@ Results:
 -/
 namespace PendingCommit.UQ
 open PC
-
-/-! ## `is_value_valid_for_index_lookup` -/
-
-/-- The value shapes the function distinguishes. `loses` is
-`Index::int_loses_f64_precision` (proven in proofs/index_layer). -/
-inductive EV where
-  | int (i : Int)
-  | float (isNaN : Bool)
-  | bool (b : Bool)
-  | str (s : String)
-  | other
-
-def exactLookup (loses : Int → Bool) : EV → Bool
-  | .int i => !loses i
-  | .float n => !n
-  | .bool _ => true
-  | .str s => !s.isEmpty
-  | .other => false
-
-theorem exactLookup_spec (loses : Int → Bool) (v : EV) :
-    exactLookup loses v = true ↔
-      (∃ i, v = .int i ∧ loses i = false) ∨ v = .float false ∨ (∃ b, v = .bool b) ∨
-      (∃ s, v = .str s ∧ s ≠ "") := by
-  cases v with
-  | int i => simp [exactLookup]
-  | float n => cases n <;> simp [exactLookup]
-  | bool b => simp [exactLookup]
-  | str s => simp [exactLookup]
-  | other => simp [exactLookup]
 
 /-! ## `unique_violated` -/
 
@@ -108,7 +75,7 @@ def gather (props : List Nat) (attr : Nat → Nat → Option V) (qf : List V →
         | none => gather props attr qf ms (vals :: keys) [] false
       else gather props attr qf ms (vals :: keys) lk false
 
-/-- `unique_violated` (:217). `affected` is the whole affected set, `isCand` the
+/-- `unique_violated`. `affected` is the whole affected set, `isCand` the
 `is_candidate` closure, `qf` is `query_for`, `lookup` runs one query,
 `scan` the label matrix / relationship tensor listing. -/
 def uniqueViolated (props : List Nat) (members : List Nat) (affected : Nat → Bool)
@@ -144,13 +111,13 @@ theorem gather_none : ∀ (ms : List Nat) (keys : List (List V)) (lk : List Q) (
         have e : (ms.filterMap key ++ vals :: keys).Nodup ↔ (vals ∉ ms.filterMap key ++ keys ∧
             (ms.filterMap key ++ keys).Nodup) := by
           rw [List.perm_middle.nodup_iff, List.nodup_cons]
-        rw [if_neg hv]
+        rw [ite_eq_right hv]
         by_cases hu : ui = true
-        · rw [if_pos hu]
+        · rw [ite_eq_left hu]
           cases hq : qf vals with
           | some q => dsimp only; rw [gather_none ms _ _ _ h', e]
           | none => dsimp only; rw [gather_none ms _ _ _ h', e]
-        · rw [if_neg hu, gather_none ms _ _ _ h', e]
+        · rw [ite_eq_right hu, gather_none ms _ _ _ h', e]
 
 /-- Invariant: while the index is still in use, every key gathered has its query queued. -/
 def GInv (keys : List (List V)) (lk : List Q) (ui : Bool) : Prop :=
@@ -173,8 +140,8 @@ theorem gather_some : ∀ (ms : List Nat) (keys : List (List V)) (lk : List Q) (
     | some vals =>
       rw [hk] at h; simp only at h
       by_cases hv : vals ∈ keys
-      · rw [if_pos hv] at h; cases h
-      rw [if_neg hv] at h
+      · rw [ite_eq_left hv] at h; cases h
+      rw [ite_eq_right hv] at h
       have fin : ∀ lk' ui', GInv qf (vals :: keys) lk' ui' →
           gather props attr qf ms (vals :: keys) lk' ui' = some r → (ui' = true → ui = true) →
           (∀ k, k ∈ r.1 ↔ k ∈ keys ∨ k ∈ vals :: ms.filterMap key) ∧ GInv qf r.1 r.2.1 r.2.2 ∧
@@ -186,7 +153,7 @@ theorem gather_some : ∀ (ms : List Nat) (keys : List (List V)) (lk : List Q) (
         · rintro ((h | h) | h) <;> simp_all
         · rintro (h | h | h) <;> simp_all
       by_cases hu : ui = true
-      · rw [if_pos hu] at h
+      · rw [ite_eq_left hu] at h
         cases hq : qf vals with
         | some q =>
           rw [hq] at h; dsimp only at h
@@ -213,7 +180,7 @@ theorem gather_some : ∀ (ms : List Nat) (keys : List (List V)) (lk : List Q) (
             · rintro ⟨-, h2⟩
               obtain ⟨q, hq'⟩ := h2 vals (by simp)
               rw [hq] at hq'; cases hq'
-      · rw [if_neg hu] at h
+      · rw [ite_eq_right hu] at h
         obtain ⟨a, b, c, d⟩ := gather_some ms (vals :: keys) lk false r (fun h => by cases h) h
         refine ⟨?_, b, fun h => absurd (c h) (by simp), ?_⟩
         · intro k; rw [a k]; simp only [List.mem_cons]; constructor
@@ -412,7 +379,7 @@ theorem uniqueViolated_agrees (props : List Nat) (members : List Nat) (affected 
     · exact .inr ⟨a, hAff a hfa hca, k, hka, b, hfb, hcb, hkb⟩
     · exact .inl ⟨a, hAff a hfa hca, b, hAff b hfb hcb, hab, k, hka, hkb⟩
 
-/-! ## `check_node_constraint` / `check_edge_constraint` since #3334 -/
+/-! ## `check_node_constraint` / `check_edge_constraint` -/
 
 /-- MANDATORY: every member has every property (the loop moved under the `match`). -/
 def checkMandatory (props affected : List Nat) (member : Nat → Bool) (present : Nat → Nat → Bool) : Bool :=
@@ -435,9 +402,9 @@ def checkUnique (props affected : List Nat) (member : Nat → Bool) (attr : Nat 
   !uniqueViolated props (affected.filter member) (fun o => decide (o ∈ affected)) attr isCand qf
     lookup scan
 
-/-- `check_node_constraint` (:1580): no such label ⇒ `Ok`. `isCand` for nodes is
+/-- `check_node_constraint`: no such label ⇒ `Ok`. `isCand` for nodes is
 `!deleted_nodes.contains(n) && constraint_node_has_label(n)` (`PC.constraintHas`). `qf`/`lookup`
-are the per-cfg `(query_for, lookup)` pair. -/
+are the `(query_for, lookup)` pair (the native index's since #3751). -/
 def checkNode2 (labelExists : Bool) (ct : CT) (props affected : List Nat) (member : Nat → Bool)
     (present : Nat → Nat → Bool) (attr : Nat → Nat → Option V) (isCand : Nat → Bool)
     (qf : List V → Option Q) (lookup : Q → List Nat) (scan : List Nat) : Bool :=
@@ -445,7 +412,7 @@ def checkNode2 (labelExists : Bool) (ct : CT) (props affected : List Nat) (membe
     | .mandatory => checkMandatory props affected member present
     | .unique => checkUnique props affected member attr isCand qf lookup scan
 
-/-- `check_edge_constraint` (:1672): membership is `PC.edgeMember`; `isCand` is
+/-- `check_edge_constraint`: membership is `PC.edgeMember`; `isCand` is
 `!deleted_relationships.contains(e)` (the index and the tensor hold only this type). -/
 def checkEdge2 (ct : CT) (props affected : List Nat) (member : Nat → Bool)
     (present : Nat → Nat → Bool) (attr : Nat → Nat → Option V) (isCand : Nat → Bool)

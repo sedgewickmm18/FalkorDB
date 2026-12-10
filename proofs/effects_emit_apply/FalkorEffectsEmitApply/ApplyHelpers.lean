@@ -4,17 +4,19 @@ import FalkorEffectsEmitApply.Digests
 
 | here | there (`graph/src/effects/v3/apply.rs`) |
 | --- | --- |
-| `AErr`, `ofString` | `ApplyError`, `From<String>` (`:43`) |
-| `idSpaceErrorMap`, `fromNodeOp` | `id_space_error_map` (`:117`), `From<NodeOpError>` (`:102`) (was `node_op`, #2846) |
-| `validateG` | `Graph::validate` → `verify_id_batches`, `verify_created_relationships` (`graph.rs:1629,1679,1646`), as `apply_effects` consumes it |
-| `requireLive` | `require_live` (`:647`, #3022) |
-| `verifyId` | `verify_id` (`:552`) |
-| `resolved`, `verifySchema`, `verifyAttribute` | `:607`, `:575`, `:595` |
-| `applyAddSchema` | `apply_add_schema` (`:532`) — get-or-create, then `verify_id` |
-| `resolveType`, `checkedTypeId`, `checkedLabelIds` | `:629`, `:674`, `:690` |
-| `checkAttrShape`, `attrMap` | `:720`, `:764` |
-| `indexOptions`, `singleIndexLabel` | `:807`, `:838` |
-| `applyEffects` | `apply_effects` (`:54`) |
+| `AErr`, `ofString` | `ApplyError`, `From<String>` |
+| `idSpaceErrorMap`, `fromNodeOp` | `id_space_error_map`, `From<NodeOpError>` |
+| `validateG` | `Graph::validate` → `verify_id_batches`, `verify_created_relationships` (`graph.rs`), as `apply_effects` consumes it |
+| `requireLive` | `require_live` |
+| `verifyId` | `verify_id` |
+| `resolved`, `verifySchema`, `verifyAttribute` | |
+| `applyAddSchema` | `apply_add_schema` — get-or-create, then `verify_id` |
+| `resolveType`, `checkedTypeId`, `checkedLabelIds` | |
+| `checkAttrShape`, `attrMap` | |
+| `indexOptions`, `singleIndexLabel` | |
+| `applyEffects` | `apply_effects` |
+| `applyEffectsWith`, `applyEffectsBesideReaders` | `apply_effects_with`, `apply_effects_beside_readers` |
+| `RecTag`, `changesSharedState` | `Record`'s variant, `changes_shared_state` |
 -/
 namespace FalkorEA
 
@@ -37,14 +39,16 @@ inductive AErr where
   | nodeHasRelationships (id : Nat)
   /-- #3022: the buffer left a relationship it created on a node that is not live. -/
   | danglingRelationship (id : Nat)
+  /-- An index or constraint record met beside the readers (`apply_effects_beside_readers`). -/
+  | needsWriteLock
 deriving DecidableEq, Repr
 
-/-- `impl From<String> for ApplyError` (`:43`). -/
+/-- `impl From<String> for ApplyError`. -/
 def ofString (s : String) : AErr := .graph s
 theorem ofString_spec (s : String) : ofString s = .graph s := rfl
 
-/-- `IdSpaceError` (`graph/id_space.rs:92`, main @ 2c874022a), as `apply.rs`
-consumes it. `Miscounted` is gone; `Inconsistent` and `AlreadyTaken` are new (#2846). -/
+/-- `IdSpaceError` (`graph/id_space.rs`, main @ 2c874022a), as `apply.rs`
+consumes it. `Miscounted` is gone; `Inconsistent` and `AlreadyTaken` are the id-space arms. -/
 inductive IdSpaceErr where
   | inconsistent (live recycled bound entry taken expected : Nat)
   | neverCreated (id : Nat)
@@ -59,7 +63,7 @@ def Kind.name : Kind → String
   | .node => "node" | .relationship => "relationship" | .label => "label"
   | .relType => "relationship type" | .attribute => "attribute"
 
-/-- `Display` of the two internal-fault variants (`id_space.rs:100-102,132`). -/
+/-- `Display` of the two internal-fault variants (`id_space.rs`). -/
 def IdSpaceErr.display : IdSpaceErr → String
   | .inconsistent l r b eb t ex =>
     s!"the id space contradicts itself: {l} live + {r} free puts the boundary at {b}, but a batch opened at {eb} having taken {t} puts it at {ex}"
@@ -72,7 +76,7 @@ def IdSpaceErr.divergence : IdSpaceErr → Bool
   | .inconsistent .. | .alreadyTaken _ => false
   | _ => true
 
-/-- `id_space_error_map` (`:117`). -/
+/-- `id_space_error_map`. -/
 def idSpaceErrorMap (k : Kind) : IdSpaceErr → AErr
   | .alreadyLive id eb => .alreadyLive k id eb
   | .alreadyRecycled id => .notLive k id "it is already in the recycle bin"
@@ -97,21 +101,32 @@ theorem idSpaceErrorMap_divergence_not_graph (k : Kind) (e : IdSpaceErr) (he : e
     idSpaceErrorMap k e ≠ .graph s := by
   cases e <;> simp_all [idSpaceErrorMap, IdSpaceErr.divergence]
 
-/-- `NodeOpError` (`graph.rs:282`, #2846: the id-space arm carries its `kind`;
-#3022: `DanglingRelationship`) and `impl From<NodeOpError> for ApplyError` (`:102`). -/
+/-- `NodeOpError` (`graph.rs`, #2846: the id-space arm carries its `kind`;
+#3022: `DanglingRelationship`; #3967: `TooManyRelationshipTypes`) and
+`impl From<NodeOpError> for ApplyError`. -/
 inductive NodeOpErr | graph (s : String) | idSpace (k : Kind) (e : IdSpaceErr)
-  | danglingRelationship (id : Nat)
+  | danglingRelationship (id : Nat) | tooManyRelationshipTypes (name : String) (max : Nat)
+/-- `TooManyRelationshipTypes`'s `Display` (`#[error(..)]`, graph.rs). -/
+def tooManyRelTypesMsg (name : String) (max : Nat) : String :=
+  "cannot create a relationship of type '" ++ name ++ "': a graph supports at most " ++
+    toString max ++ " relationship types with relationships"
 def fromNodeOp : NodeOpErr → AErr
   | .graph s => .graph s
   | .idSpace k e => idSpaceErrorMap k e
   | .danglingRelationship id => .danglingRelationship id
+  | .tooManyRelationshipTypes n m => .graph (tooManyRelTypesMsg n m)
 theorem fromNodeOp_spec (k : Kind) (s : String) (e : IdSpaceErr) (id : Nat) :
     fromNodeOp (.graph s) = .graph s ∧ fromNodeOp (.idSpace k e) = idSpaceErrorMap k e ∧
     fromNodeOp (.danglingRelationship id) = .danglingRelationship id := ⟨rfl, rfl, rfl⟩
 
-/-- `Graph::validate` (`graph.rs:1629`) = `verify_id_batches()?` (the node space,
+/-- #3967: a type-limit refusal surfaces as `ApplyError::Graph` with the graph's own words
+(`e.to_string()`), never as an id-space divergence. -/
+theorem fromNodeOp_tooMany (n : String) (m : Nat) :
+    fromNodeOp (.tooManyRelationshipTypes n m) = .graph (tooManyRelTypesMsg n m) := rfl
+
+/-- `Graph::validate` (`graph.rs`) = `verify_id_batches()?` (the node space,
 then the relationship space, each refusal wrapped with its kind), then — since
-#3022 — `verify_created_relationships()` (`graph.rs:1646`), abstracted here as
+#3022 — `verify_created_relationships()` (`graph.rs`), abstracted here as
 the lowest relationship the batch created whose endpoints are not both live
 (proved against the Rust in `proofs/graph_queries`, `verifyCreatedRels_spec`). -/
 def validateG {G} (verifyN verifyE : G → Except IdSpaceErr Unit) (dangling : G → Option Nat) (g : G) :
@@ -133,7 +148,7 @@ theorem validateG_ok {G} (verifyN verifyE : G → Except IdSpaceErr Unit) (dangl
   cases verifyE g <;> simp
   cases dangling g <;> simp
 
-/-- `require_live` (`:647`, #3022): `refuse_not_live` on the kind's id space,
+/-- `require_live` (#3022): `refuse_not_live` on the kind's id space,
 refusals through `id_space_error_map`. `refuse` is `IdSpace::refuse_not_live`,
 which accepts exactly the live ids (`proofs/id_space`, `refuseNotLive_live`) and
 refuses only with `AlreadyRecycled`/`NeverCreated` (`refuseNotLive_err`). -/
@@ -160,14 +175,14 @@ theorem requireLive_notLive {S} (refuse : S → Except IdSpaceErr Unit) (k : Kin
 
 /-! ### Name ↔ id checks -/
 
-/-- `verify_id` (`:552`). -/
+/-- `verify_id`. -/
 def verifyId (k : Kind) (name : Name) (expected assigned : Nat) (local_ : Option Name) : Except AErr Unit :=
   if assigned = expected then .ok () else .error (.idMismatch k name expected assigned local_)
 
 theorem verifyId_ok (k name e a l) : verifyId k name e a l = .ok () ↔ a = e := by
   unfold verifyId; split <;> simp_all
 
-/-- `resolved` (`:607`). -/
+/-- `resolved`. -/
 def resolved (k : Kind) (name : Name) (id : Nat) (local_ : Option Name) : Except AErr Unit :=
   match local_ with
   | some l => if l = name then .ok () else .error (.nameMismatch k name id l)
@@ -176,11 +191,11 @@ def resolved (k : Kind) (name : Name) (id : Nat) (local_ : Option Name) : Except
 theorem resolved_ok (k name id l) : resolved k name id l = .ok () ↔ l = some name := by
   unfold resolved; split <;> (try split) <;> simp_all
 
-/-- `verify_schema` (`:575`): the replica's own dictionary must hold `name` at `id`. -/
+/-- `verify_schema`: the replica's own dictionary must hold `name` at `id`. -/
 def verifySchema (labels types : List Name) (node : Bool) (id : Nat) (name : Name) : Except AErr Unit :=
   if node then resolved .label name id labels[id]? else resolved .relType name id types[id]?
 
-/-- `verify_attribute` (`:595`). -/
+/-- `verify_attribute`. -/
 def verifyAttribute (attrs : List Name) (id : Nat) (name : Name) : Except AErr Unit :=
   resolved .attribute name id attrs[id]?
 
@@ -198,7 +213,7 @@ def intern (dict : List Name) (n : Name) : Nat × List Name :=
   | some i => (i, dict)
   | none => (dict.length, dict ++ [n])
 
-/-- `apply_add_schema` (`:532`): intern, then compare the assigned id with the
+/-- `apply_add_schema`: intern, then compare the assigned id with the
 record's. The dictionary is updated *before* the check (as in the Rust); a
 refusal fails the whole payload, so that write never survives. -/
 def applyAddSchema (dict : List Name) (id : Nat) (name : Name) (k : Kind) : List Name × Except AErr Unit :=
@@ -217,10 +232,10 @@ theorem applyAddSchema_eq_applyAddName (dict : List Name) (id : Nat) (name : Nam
 
 /-! ### Id bounds -/
 
-/-- `resolve_type` (`:629`). -/
+/-- `resolve_type`. -/
 def resolveType (types : List Name) (rid : Nat) : Except AErr Name :=
   match types[rid]? with | some t => .ok t | none => .error (.idOutOfRange .relType rid)
-/-- `checked_type_id` (`:674`). -/
+/-- `checked_type_id`. -/
 def checkedTypeId (types : List Name) (rid : Nat) : Except AErr Nat :=
   match resolveType types rid with | .ok _ => .ok rid | .error e => .error e
 
@@ -230,7 +245,7 @@ theorem checkedTypeId_ok (types rid) : checkedTypeId types rid = .ok rid ↔ rid
   | none => simp; exact List.getElem?_eq_none_iff.mp h
   | some t => simp; exact (List.getElem?_eq_some_iff.mp h).1
 
-/-- `checked_label_ids` (`:690`): every label id below the dictionary size, else
+/-- `checked_label_ids`: every label id below the dictionary size, else
 the first offender. -/
 def checkedLabelIds (bound : Nat) : List Nat → Except AErr (List Nat)
   | [] => .ok []
@@ -265,7 +280,7 @@ theorem checkedLabelIds_ok (bound : Nat) : ∀ ls, checkedLabelIds bound ls = .o
           have := ih.mpr (fun x hx => hall x (by simp [hx]))
           simp only [Except.ok.injEq] at this; subst this; rfl
 
-/-- `check_attr_shape` (`:720`): in range, strictly ascending, `rows = ids × width`. -/
+/-- `check_attr_shape`: in range, strictly ascending, `rows = ids × width`. -/
 def firstNotAsc : List Nat → Option (Nat × Nat)
   | a :: b :: t => if a ≥ b then some (a, b) else firstNotAsc (b :: t)
   | _ => none
@@ -321,10 +336,10 @@ theorem checkAttrShape_ok (bound n attrIds nRows) :
       have hp := (firstNotAsc_none _).mp hn
       simp only
       by_cases hr : nRows ≠ n * attrIds.length
-      · rw [if_pos hr]; simp only [reduceCtorEq, false_iff, not_and]; intro _ _ h; exact hr h
-      · rw [if_neg hr]; simp only [true_iff]; exact ⟨hall, hp, by omega⟩
+      · rw [ite_eq_left hr]; simp only [reduceCtorEq, false_iff, not_and]; intro _ _ h; exact hr h
+      · rw [ite_eq_right hr]; simp only [true_iff]; exact ⟨hall, hp, by omega⟩
 
-/-- `attr_map` (`:764`): check, then `id ↦ [(attr_id, rows[row*w + col])]`.
+/-- `attr_map`: check, then `id ↦ [(attr_id, rows[row*w + col])]`.
 `FxHashMap::insert` keeps the last write for a repeated id. -/
 def attrMap {V} [Inhabited V] (bound : Nat) (ids attrIds : List Nat) (rows : List V) : Except AErr (List (Nat × List (Nat × V))) :=
   match checkAttrShape bound ids.length attrIds rows.length with
@@ -368,7 +383,7 @@ theorem attrMap_row {V} [Inhabited V] (bound : Nat) (ids attrIds : List Nat) (ro
 
 inductive IdxType | range | fulltext | vector deriving DecidableEq, Repr
 
-/-- `index_options` (`:807`). -/
+/-- `index_options`. -/
 def indexOptions {T Vo} (t : IdxType) (text : T) (vec : Option Vo) : Option (Sum T Vo) :=
   match t with
   | .vector => vec.map .inr
@@ -379,7 +394,7 @@ theorem indexOptions_spec {T Vo} (text : T) (vec : Option Vo) :
     indexOptions .range text vec = none ∧ indexOptions .fulltext text vec = some (.inl text) ∧
     indexOptions .vector text vec = vec.map .inr := ⟨rfl, rfl, rfl⟩
 
-/-- `single_index_label` (`:838`): exactly one schema. -/
+/-- `single_index_label`: exactly one schema. -/
 def singleIndexLabel (schemas : List (Nat × Name)) : Except AErr Name :=
   match schemas with
   | [s] => .ok s.2
@@ -394,7 +409,7 @@ theorem singleIndexLabel_ok (schemas : List (Nat × Name)) (n : Name) :
     · rintro ⟨id, rfl⟩; rfl
   · rename_i h; simp; intro id he; exact h _ he
 
-/-! ### `apply_effects` (`:54`) -/
+/-! ### `apply_effects` -/
 
 /-- Open, apply every record in order threading the `IndexDocs` (stop at the
 first refusal), `g.validate()?` (the batch `Graph::new_version` opened: both id
@@ -402,7 +417,7 @@ spaces verified, refusals through `From<NodeOpError>`), then commit the index
 docs. Graph steps are parameters. Since #2846 the batch lives on the graph
 rather than in a local `BufferOps`. Since #3307 `D` is the whole `IndexDocs` (the
 graph's write methods fill the part they produce, including the native index's
-staged `native`) and `commit` is `g.commit_index_docs(&mut docs)` (`:92`; `Graph::commit_index_docs`, graph.rs:3913,
+staged `native`) and `commit` is `g.commit_index_docs(&mut docs)` (`Graph::commit_index_docs`, graph.rs,
 `GQ.commitIndexDocs` in proofs/graph_queries): native apply, then the RediSearch node
 and edge documents. -/
 def applyEffects {G R D} (openP : Except AErr (List R)) (applyRec : G → D → R → Except AErr (G × D))
@@ -447,5 +462,121 @@ theorem applyEffects_validate_refused {G R D} (openP applyRec commit) (verifyN v
     (hv : validateG verifyN verifyE dangling g' = .error e) :
     applyEffects openP applyRec (validateG verifyN verifyE dangling) commit g d = .error (fromNodeOp e) := by
   simp [applyEffects, ho, hf, hv]
+
+/-! ### `apply_effects_with`, `apply_effects_beside_readers`, `changes_shared_state` -/
+
+/-- A record's variant, as `changes_shared_state` reads it. -/
+inductive RecTag where
+  | createIndex | dropIndex | createConstraint | dropConstraint | other
+deriving DecidableEq, Repr
+
+/-- `changes_shared_state`: the index and constraint records. -/
+def changesSharedState : RecTag → Bool
+  | .createIndex | .dropIndex | .createConstraint | .dropConstraint => true
+  | .other => false
+
+theorem changesSharedState_spec (t : RecTag) :
+    changesSharedState t = true ↔
+      t = .createIndex ∨ t = .dropIndex ∨ t = .createConstraint ∨ t = .dropConstraint := by
+  cases t <;> simp [changesSharedState]
+
+/-- One step of `apply_effects_with`'s loop: unless `shared`, a record that changes shared
+state is refused with `NeedsWriteLock` before `apply_record` runs. -/
+def stepWith {G R D} (shared : Bool) (isShared : R → Bool) (applyRec : G → D → R → Except AErr (G × D))
+    (st : G × D) (r : R) : Except AErr (G × D) :=
+  if !shared && isShared r then .error .needsWriteLock else applyRec st.1 st.2 r
+
+/-- `apply_effects_with`: `applyEffects` with the `shared` check in the record loop. -/
+def applyEffectsWith {G R D} (shared : Bool) (isShared : R → Bool) (openP : Except AErr (List R))
+    (applyRec : G → D → R → Except AErr (G × D))
+    (validate : G → Except NodeOpErr Unit) (commit : G → D → G) (g : G) (d : D) :
+    Except AErr G :=
+  applyEffects openP (fun g d r => stepWith shared isShared applyRec (g, d) r) validate commit g d
+
+/-- `apply_effects_beside_readers`. -/
+def applyEffectsBesideReaders {G R D} (isShared : R → Bool) (openP : Except AErr (List R))
+    (applyRec : G → D → R → Except AErr (G × D))
+    (validate : G → Except NodeOpErr Unit) (commit : G → D → G) (g : G) (d : D) : Except AErr G :=
+  applyEffectsWith false isShared openP applyRec validate commit g d
+
+/-- **`apply_effects` is `apply_effects_with(.., true)`, the old model unchanged.** -/
+theorem applyEffects_eq_with_shared {G R D} (isShared : R → Bool) (openP : Except AErr (List R))
+    (applyRec : G → D → R → Except AErr (G × D)) (validate : G → Except NodeOpErr Unit)
+    (commit : G → D → G) (g : G) (d : D) :
+    applyEffects openP applyRec validate commit g d =
+      applyEffectsWith true isShared openP applyRec validate commit g d := by
+  simp [applyEffectsWith, stepWith]
+
+theorem foldlM_stepWith_noShared {G R D} (isShared : R → Bool) (applyRec : G → D → R → Except AErr (G × D)) :
+    ∀ (recs : List R) (st : G × D), (∀ r ∈ recs, isShared r = false) →
+      recs.foldlM (fun (st : G × D) r => stepWith false isShared applyRec st r) st =
+        recs.foldlM (fun (st : G × D) r => applyRec st.1 st.2 r) st
+  | [], _, _ => rfl
+  | r :: rs, st, h => by
+    have hr : isShared r = false := h r (by simp)
+    simp only [List.foldlM_cons, stepWith, hr, Bool.and_false, Bool.false_eq_true, if_false]
+    cases applyRec st.1 st.2 r with
+    | error e => rfl
+    | ok st' => exact foldlM_stepWith_noShared isShared applyRec rs st' (fun x hx => h x (by simp [hx]))
+
+/-- **Beside the readers, a buffer with no index or constraint record applies exactly as
+under the lock.** -/
+theorem besideReaders_eq_of_noShared {G R D} (isShared : R → Bool) (recs : List R)
+    (applyRec : G → D → R → Except AErr (G × D)) (validate : G → Except NodeOpErr Unit)
+    (commit : G → D → G) (g : G) (d : D) (h : ∀ r ∈ recs, isShared r = false) :
+    applyEffectsBesideReaders isShared (.ok recs) applyRec validate commit g d =
+      applyEffects (.ok recs) applyRec validate commit g d := by
+  simp only [applyEffectsBesideReaders, applyEffectsWith, applyEffects]
+  rw [foldlM_stepWith_noShared isShared applyRec recs (g, d) h]
+
+/-- **Beside the readers, a buffer that holds an index or constraint record never succeeds**:
+its first such record is refused with `NeedsWriteLock`, or an earlier one refused first. -/
+theorem besideReaders_ok_noShared {G R D} (isShared : R → Bool) (recs : List R)
+    (applyRec : G → D → R → Except AErr (G × D)) (validate : G → Except NodeOpErr Unit)
+    (commit : G → D → G) (g g' : G) (d : D)
+    (h : applyEffectsBesideReaders isShared (.ok recs) applyRec validate commit g d = .ok g') :
+    ∀ r ∈ recs, isShared r = false := by
+  unfold applyEffectsBesideReaders applyEffectsWith at h
+  obtain ⟨recs', g1, d1, ho, hf, -, -⟩ := applyEffects_ok _ _ _ _ _ _ _ h
+  injection ho with ho; subst ho
+  suffices ∀ (rs : List R) (st st' : G × D),
+      rs.foldlM (fun (st : G × D) r => stepWith false isShared applyRec st r) st = .ok st' →
+      ∀ r ∈ rs, isShared r = false from this recs _ _ hf
+  intro rs
+  induction rs with
+  | nil => intro _ _ _ r hr; cases hr
+  | cons x xs ih =>
+    intro st st' hx r hr
+    simp only [List.foldlM_cons] at hx
+    cases hs : stepWith false isShared applyRec st x with
+    | error e => rw [hs] at hx; cases hx
+    | ok st1 =>
+      rw [hs] at hx
+      rcases List.mem_cons.mp hr with rfl | hr'
+      · cases hc : isShared r
+        · rfl
+        · simp [stepWith, hc] at hs
+      · exact ih st1 st' hx r hr'
+
+/-- **The refusal comes before the record applies**: when the records before a shared one
+applied to `st`, the loop stops there with `NeedsWriteLock`; `apply_record` never sees it. -/
+theorem besideReaders_refuses_at_shared {G R D} (isShared : R → Bool) (pre post : List R) (r : R)
+    (applyRec : G → D → R → Except AErr (G × D)) (validate : G → Except NodeOpErr Unit)
+    (commit : G → D → G) (g : G) (d : D) (st : G × D) (hr : isShared r = true)
+    (hpre : pre.foldlM (fun (st : G × D) r => stepWith false isShared applyRec st r) (g, d) = .ok st) :
+    applyEffectsBesideReaders isShared (.ok (pre ++ r :: post)) applyRec validate commit g d =
+      .error .needsWriteLock := by
+  simp only [applyEffectsBesideReaders, applyEffectsWith, applyEffects]
+  rw [List.foldlM_append, hpre]
+  simp [List.foldlM_cons, stepWith, hr, bind, Except.bind]
+
+/-- **Under the lock (`shared`), nothing is refused with `NeedsWriteLock` that the old
+`apply_effects` would not refuse the same way.** -/
+theorem applyEffectsWith_true {G R D} (isShared : R → Bool) (openP : Except AErr (List R))
+    (applyRec : G → D → R → Except AErr (G × D)) (validate : G → Except NodeOpErr Unit)
+    (commit : G → D → G) (g : G) (d : D) :
+    applyEffectsWith true isShared openP applyRec validate commit g d =
+      applyEffects openP applyRec validate commit g d :=
+  (applyEffects_eq_with_shared isShared openP applyRec validate commit g d).symm
 
 end FalkorEA

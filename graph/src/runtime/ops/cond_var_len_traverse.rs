@@ -29,6 +29,7 @@
 //! lists are lazily cached per node to avoid creating GraphBLAS iterators
 //! at every DFS step.
 
+use arcstr::ArcStr;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -80,7 +81,7 @@ type UsedEdges = SmallVec<[u64; 12]>;
 #[allow(clippy::struct_excessive_bools)]
 struct VarLenIter<'a> {
     runtime: &'a Runtime<'a>,
-    rp: &'a QueryRelationship<Arc<String>, Arc<String>, Variable>,
+    rp: &'a QueryRelationship<ArcStr, ArcStr, Variable>,
     /// WHERE-clause per-hop edge filter plus the owned input row used as its
     /// evaluation environment (only cloned when a filter is present).
     edge_filter: Option<(&'a QueryExpr<Variable>, Row)>,
@@ -192,7 +193,6 @@ impl VarLenIter<'_> {
     /// not per frame. The borrow is released on return — always before a
     /// yield. A WHERE-filter evaluation error is parked in
     /// [`error`](Self::error) and halts the traversal.
-    #[allow(clippy::too_many_lines)]
     fn advance(&mut self) {
         let rt = self.runtime;
         let g = rt.graph();
@@ -248,7 +248,17 @@ impl VarLenIter<'_> {
                     continue;
                 }
 
-                let neighbor = if reversed {
+                // An undirected walk follows an edge either way, so it reads the
+                // same whether it starts at `from` or, reversed, at `to`.
+                let neighbor = if bidirectional {
+                    if edge_src == current {
+                        Some(edge_dst)
+                    } else if edge_dst == current {
+                        Some(edge_src)
+                    } else {
+                        None
+                    }
+                } else if reversed {
                     if edge_dst == current {
                         Some(edge_src)
                     } else {
@@ -256,8 +266,6 @@ impl VarLenIter<'_> {
                     }
                 } else if edge_src == current {
                     Some(edge_dst)
-                } else if bidirectional && edge_dst == current {
-                    Some(edge_src)
                 } else {
                     None
                 };
@@ -430,7 +438,7 @@ pub struct CondVarLenTraverseOp<'a> {
     /// emitter resumes a partially-drained input batch across `next()` calls, so
     /// a batch that produces more than `BATCH_SIZE` results never drops rows.
     pub(crate) emitter: BatchedResultEmitter<'a, VarLenResult>,
-    relationship_pattern: &'a QueryRelationship<Arc<String>, Arc<String>, Variable>,
+    relationship_pattern: &'a QueryRelationship<ArcStr, ArcStr, Variable>,
     /// Optional per-hop edge filter expression (absorbed from WHERE clause by the optimizer).
     edge_filter: Option<&'a QueryExpr<Variable>>,
     /// `@prev(<id>)` marker variable found in `edge_filter`, if any.
@@ -455,7 +463,7 @@ impl<'a> CondVarLenTraverseOp<'a> {
     pub fn new(
         runtime: &'a Runtime<'a>,
         child: Box<BatchOp<'a>>,
-        relationship_pattern: &'a QueryRelationship<Arc<String>, Arc<String>, Variable>,
+        relationship_pattern: &'a QueryRelationship<ArcStr, ArcStr, Variable>,
         edge_filter: Option<&'a QueryExpr<Variable>>,
         emit_path: bool,
         path_var: Option<u32>,
@@ -517,7 +525,7 @@ impl<'a> CondVarLenTraverseOp<'a> {
     )]
     fn expand_row(
         runtime: &'a Runtime<'a>,
-        rp: &'a QueryRelationship<Arc<String>, Arc<String>, Variable>,
+        rp: &'a QueryRelationship<ArcStr, ArcStr, Variable>,
         edge_filter: Option<&'a QueryExpr<Variable>>,
         prev_var: Option<&'a Variable>,
         emit_path: bool,
@@ -557,8 +565,10 @@ impl<'a> CondVarLenTraverseOp<'a> {
 
         // When `to` is bound but `from` is unbound (e.g. `(:L1)<-[:R1*]-()`)
         // we reverse the traversal: start from the bound `to` node and follow
-        // edges in the opposite direction, emitting destinations as `from`.
-        let reversed = from_id.is_none() && to_id.is_some() && !bidirectional;
+        // edges in the opposite direction, emitting destinations as `from`. An
+        // undirected walk reverses too: it follows edges both ways, and only the
+        // start, the emitted endpoints and the path order change.
+        let reversed = from_id.is_none() && to_id.is_some();
 
         // Get starting nodes
         let start_nodes: Vec<NodeId> = if reversed {

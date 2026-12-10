@@ -1,7 +1,7 @@
 import FalkorIndexLayer.IndexM
 import FalkorIndexLayer.Proofs
 /-
-# `Indexer` (`graph/src/index/indexer.rs`, origin/main 3fec7d7c9; `create_index` re-targeted to 73077bb4a, #3086)
+# `Indexer` (`graph/src/index/indexer.rs`, origin/main 3fec7d7c9)
 
 The `ArcSwap<HashMap<label, Arc<Index>>>` is `map : AMap Idx`; a store is a
 functional update (readers see either the old or the new map, which is what
@@ -15,7 +15,7 @@ inductive IdxOptions
   | vector (v : VecOpts)
 
 /-- `IndexOptions::language` / `stopwords` / `field_options` / `vector_options`
-(`indexer.rs:102-145`). -/
+(`indexer.rs`). -/
 def IdxOptions.language : IdxOptions → Option String
   | .text o => o.language | .vector _ => none
 def IdxOptions.stopwords : IdxOptions → Option (List String)
@@ -39,7 +39,7 @@ theorem IdxOptions.spec (o : TextOpts) (v : VecOpts) :
   · simp only [IdxOptions.fieldOptions]; split <;> simp_all [or_assoc]
   · intro fo h; simp only [IdxOptions.fieldOptions] at h; split at h <;> cases h; simp
 
-/-- `PopulationTicket` (`indexer.rs:76-97`). -/
+/-- `PopulationTicket` (`indexer.rs`). -/
 structure Ticket where
   label : String
   gen : Nat
@@ -72,11 +72,11 @@ def memoryUsage (I : Ixr) (mem : Nat → Nat) : Nat := (I.map.map (·.2.memoryUs
 def fieldName (t : IType) (a : String) : String :=
   match t with | .range => "range:" ++ a | .fulltext => a | .vector => "vector:" ++ a
 
-/-- The field built for one attribute (`indexer.rs:269-287`). -/
+/-- The field built for one attribute (`indexer.rs`). -/
 def mkField (t : IType) (fo : Option TextOpts) (vo : Option VecOpts) (a : String) : Field :=
   match vo with | some v => Field.newVec (fieldName t a) t v | none => Field.new (fieldName t a) t fo
 
-/-- The attribute loop of `create_index` (`indexer.rs:268-299`). -/
+/-- The attribute loop of `create_index` (`indexer.rs`). -/
 def addAttrs (t : IType) (fo : Option TextOpts) (vo : Option VecOpts) :
     Idx → AMap (List Field) → List String → Except String (Idx × AMap (List Field))
   | x, nf, [] => .ok (x, nf)
@@ -88,7 +88,7 @@ def addAttrs (t : IType) (fo : Option TextOpts) (vo : Option VecOpts) :
     let x' := if x.containsField a then x.addFieldToExisting a f else x.insertField a f
     addAttrs t fo vo x' nf' as
 
-/-- The validation loop (`indexer.rs:247-259`). -/
+/-- The validation loop (`indexer.rs`). -/
 def validate (existing : Option Idx) (t : IType) : List String → List String → Except String Unit
   | _, [] => .ok ()
   | seen, a :: as =>
@@ -103,7 +103,7 @@ def optParts (lower : String → String) (opts : Option IdxOptions) :
   | some (.vector v) => (none, none, none, some v)
   | none => (none, none, none, none)
 
-/-- The pre-validation of `create_index` (`indexer.rs:222-241`). -/
+/-- The pre-validation of `create_index` (`indexer.rs`). -/
 def preCheck (existing : Option Idx) (t : IType) (label : String)
     (p : Option String × Option (List String) × Option TextOpts × Option VecOpts) : Except String Unit :=
   if existing.any (·.hasFulltextField) && p.1.isSome then
@@ -113,10 +113,12 @@ def preCheck (existing : Option Idx) (t : IType) (label : String)
   else if p.2.2.1.isSome && t != .fulltext then .error "Text index options are only valid for fulltext indexes"
   else .ok ()
 
-/-- The RS spec step of `create_index` (`indexer.rs:300-328`). -/
+/-- The RS spec step of `create_index` (`indexer.rs`). Since #3751 a Range index makes no RediSearch call
+(`if *index_type != IndexType::Range`): the index is left as it is. -/
 def specStep (E : Env) (t : IType) (label : String) (language : Option String)
     (stopwords : Option (List String)) (fo : Option TextOpts) (x1 : Idx) (nf : AMap (List Field)) :
     Except String Idx :=
+  if t = .range then .ok x1 else
   if x1.hasRsIndex then
     (if t = .vector then x1.recreateIndex label E.langOk E.tieredOk E.fresh E.bumpTo
      else x1.registerFields nf fo E.tieredOk)
@@ -124,7 +126,7 @@ def specStep (E : Env) (t : IType) (label : String) (language : Option String)
     | .error e => .error e
     | .ok x' => x'.registerFields nf fo E.tieredOk
 
-/-- Language/stopwords defaults and progress (`indexer.rs:333-345`). -/
+/-- Language/stopwords defaults and progress (`indexer.rs`). -/
 def finish (t : IType) (language : Option String) (stopwords : Option (List String)) (total : Nat)
     (x2 : Idx) : Idx :=
   let x3 := if x2.language.isNone && t = .fulltext then
@@ -133,7 +135,7 @@ def finish (t : IType) (language : Option String) (stopwords : Option (List Stri
   let x4 := if stopwords.isSome && x3.stopwords.isNone then x3.setStopwords stopwords else x3
   x4.setProgress 0 total
 
-/-- #3086 (73077bb4a, `indexer.rs:357-359`): every field added to an existing
+/-- #3086 (73077bb4a, `indexer.rs`): every field added to an existing
 entry starts a new population generation (`bump_id`), after every fallible step. -/
 def regen (existing : Option Idx) (g : Nat) (x : Idx) : Idx :=
   if existing.isSome then x.bumpId g else x
@@ -143,7 +145,7 @@ theorem regen_fields (ex : Option Idx) (g : Nat) (x : Idx) :
     (regen ex g x).progressOf = x.progressOf := by
   unfold regen; split <;> simp [Idx.bumpId, Idx.progressOf]
 
-/-- Everything after validation (`indexer.rs:264-366`). -/
+/-- Everything after validation (`indexer.rs`). -/
 def build (E : Env) (I : Ixr) (t : IType) (label : String) (attrs : List String) (total : Nat)
     (p : Option String × Option (List String) × Option TextOpts × Option VecOpts) : Except String Ixr :=
   let x0 := match I.map.get label with | some x => x.cloneForUpdate | none => Idx.default E.freshId
@@ -163,23 +165,35 @@ theorem finish_fields (t : IType) (l : Option String) (s : Option (List String))
 
 theorem specStep_ok (E : Env) (t : IType) (label : String) (la : Option String) (st : Option (List String))
     (fo : Option TextOpts) (x1 : Idx) (nf : AMap (List Field)) (x2 : Idx)
-    (h : specStep E t label la st fo x1 nf = .ok x2) : x2.fields = x1.fields ∧ x2.hasRsIndex = true := by
+    (hv : t = .vector → ∃ f ∈ x1.allFields, f.ty = .vector)
+    (h : specStep E t label la st fo x1 nf = .ok x2) :
+    x2.fields = x1.fields ∧ (t ≠ .range → x2.hasRsIndex = true) ∧ (t = .range → x2 = x1) := by
   unfold specStep at h
+  by_cases hr : t = .range
+  · simp only [hr, ite_true] at h; cases h; exact ⟨rfl, fun h => absurd hr h, fun _ => rfl⟩
+  simp only [hr, ite_false] at h
+  refine ?_
   split at h
   · next hrs =>
     split at h
-    · obtain ⟨s, f, -⟩ := Idx.recreateIndex_ok _ _ _ _ _ _ _ h
-      exact ⟨f, by simp [Idx.hasRsIndex, s]⟩
+    · next hvec =>
+      obtain ⟨f, -, -, -, hs, -⟩ := Idx.recreateIndex_ok _ _ _ _ _ _ _ h
+      refine ⟨f, fun _ => ?_, fun h => absurd h hr⟩
+      -- a vector field is not Range, so the recreate leaves a spec
+      obtain ⟨g, hg, hgt⟩ := hv (by simpa using hvec)
+      have hany : (Idx.allFieldsOf x1.fields).any (fun f => f.ty != .range) = true := by
+        simp only [List.any_eq_true]; exact ⟨g, hg, by simp [hgt]⟩
+      simp [Idx.hasRsIndex, (hs hany).1]
     · obtain ⟨s, f, -⟩ := Idx.registerFields_ok _ _ _ _ _ h
-      exact ⟨f, by simp [Idx.hasRsIndex, s]; simpa [Idx.hasRsIndex] using hrs⟩
+      exact ⟨f, fun _ => by simp [Idx.hasRsIndex, s]; simpa [Idx.hasRsIndex] using hrs, fun h => absurd h hr⟩
   · split at h
     · cases h
     · next x' hx' =>
       obtain ⟨s1, -, f1, -⟩ := Idx.createRsIndex_ok _ _ _ _ _ _ _ hx'
       obtain ⟨s2, f2, -⟩ := Idx.registerFields_ok _ _ _ _ _ h
-      exact ⟨f2.trans f1, by simp [Idx.hasRsIndex, s2, s1]⟩
+      exact ⟨f2.trans f1, fun _ => by simp [Idx.hasRsIndex, s2, s1], fun h => absurd h hr⟩
 
-/-- `Indexer::create_index` (`indexer.rs:181`). -/
+/-- `Indexer::create_index` (`indexer.rs`). -/
 def createIndex (E : Env) (I : Ixr) (t : IType) (label : String) (attrs : List String) (total : Nat)
     (opts : Option IdxOptions) : Except String Ixr :=
   let p := optParts E.lower opts
@@ -189,7 +203,7 @@ def createIndex (E : Env) (I : Ixr) (t : IType) (label : String) (attrs : List S
     | .error e => .error e
     | .ok () => build E I t label attrs total p
 
-/-- The drop loop (`indexer.rs:383-397`). -/
+/-- The drop loop (`indexer.rs`). -/
 def dropAttrs (t : IType) : Idx → Bool → List String → Idx × Bool
   | x, r, [] => (x, r)
   | x, r, a :: as =>
@@ -200,7 +214,7 @@ def dropAttrs (t : IType) : Idx → Bool → List String → Idx × Bool
         dropAttrs t (if fs.length = 1 then (x.removeField a).2 else x.retainFields a t) true as
       else dropAttrs t x r as
 
-/-- `Indexer::drop_index` (`indexer.rs:359`). -/
+/-- `Indexer::drop_index` (`indexer.rs`). -/
 def dropIndex (I : Ixr) (label : String) (attrs : List String) (t : IType) (total : Nat) :
     Option (Nat × Nat) × Ixr :=
   match I.map.get label with
@@ -213,9 +227,11 @@ def dropIndex (I : Ixr) (label : String) (attrs : List String) (t : IType) (tota
     let x'' := if removed then x'.setProgress 0 total else x'
     (some (before - x''.indexCount, x''.indexCount), { I with map := I.map.upd label x'' })
 
-/-- `Indexer::remove` (`indexer.rs:411`). -/
-def remove (I : Ixr) (label : String) : Ixr :=
-  if (I.map.get label).isSome then { I with map := I.map.erase label } else I
+/-- `Indexer::remove_if_empty` (`indexer.rs`, #3856; was `remove`): erase the
+entry only while it still has no fields (`index_count() == 0`), since a
+`CREATE INDEX` may have re-filled it before the background drop ran. -/
+def removeIfEmpty (I : Ixr) (label : String) : Ixr :=
+  if (I.map.get label).any (·.indexCount == 0) then { I with map := I.map.erase label } else I
 
 def hasFieldForLabel (I : Ixr) (l a : String) (t : IType) : Bool :=
   match I.map.get l with | some x => x.hasFieldWithType a t | none => false
@@ -225,32 +241,32 @@ def isLabelIndexed (I : Ixr) (l a : String) (t : IType) : Bool :=
 def isAttrIndexed (I : Ixr) (l a : String) : Bool :=
   match I.map.get l with | some x => operational x && x.containsField a | none => false
 /-- Routing shared by `query`, `query_edges`, `fulltext_query(_edges)`,
-`vector_query(_edges)` (`indexer.rs:467-551`): the per-label index, or the
+`vector_query(_edges)` (`indexer.rs`): the per-label index, or the
 empty iterator when the label has none. -/
 def route (I : Ixr) (l : String) : Option Idx := I.map.get l
 def vectorField (I : Ixr) (l a : String) : Option Field := do
   let x ← I.map.get l
   let fs ← x.getFields a
   fs.find? (fun f => f.ty == .vector && f.vopts.isSome)
-/-- `get_vector_metric` (`indexer.rs:562`). -/
+/-- `get_vector_metric` (`indexer.rs`). -/
 def getVectorMetric (I : Ixr) (l a : String) : Option String := do
   let x ← I.map.get l
   let fs ← x.getFields a
   (fs.find? (fun f => f.ty == .vector && (f.vopts.bind (·.sim)).isSome)).bind (fun f => f.vopts.bind (·.sim))
-/-- `get_vector_dimension` (`indexer.rs:585`). -/
+/-- `get_vector_dimension` (`indexer.rs`). -/
 def getVectorDimension (I : Ixr) (l a : String) : Option Nat :=
   (vectorField I l a).bind (fun f => f.vopts.map (·.dimension))
 def getFields (I : Ixr) (l : String) : AMap (List Field) := ((I.map.get l).map (·.fields)).getD []
 def getAllFields (I : Ixr) : List (String × AMap (List Field)) :=
   (I.map.filter (fun p => !p.2.isEmpty)).map (fun p => (p.1, p.2.fields))
-/-- `index_info` (`indexer.rs:793`): non-empty indexes, sorted by label (`le`
+/-- `index_info` (`indexer.rs`): non-empty indexes, sorted by label (`le`
 is `String`'s `Ord`, passed in so that only its order laws are used). -/
 def indexInfo (I : Ixr) (le : String → String → Bool) : List (String × Idx) :=
   (I.map.filter (fun p => !p.2.isEmpty)).mergeSort (fun a b => le a.1 b.1)
 def hasIndex (I : Ixr) (l : String) : Bool := (I.map.get l).isSome
 def hasIndexedAttr (I : Ixr) (l a : String) : Bool :=
   match I.map.get l with | some x => x.containsField a | none => false
-/-- `update_progress` (`indexer.rs:840`): the atomics are interior-mutable, so
+/-- `update_progress` (`indexer.rs`): the atomics are interior-mutable, so
 the published index itself changes. -/
 def updateProgress (I : Ixr) (l : String) (p : Nat) : Ixr :=
   match I.map.get l with
@@ -368,14 +384,22 @@ theorem addAttrs_spec (t : IType) (fo : Option TextOpts) (vo : Option VecOpts) :
 theorem hft_fields (x y : Idx) (h : y.fields = x.fields) (a : String) (t : IType) :
     y.hasFieldWithType a t = x.hasFieldWithType a t := by simp [Idx.hasFieldWithType, h]
 
+theorem amap_get_mem {β : Type} (m : AMap β) (a : String) (v : β) (h : m.get a = some v) :
+    ∃ p ∈ m, p.2 = v := by
+  unfold AMap.get at h
+  cases hf : m.find? (·.1 == a) with
+  | none => simp [hf] at h
+  | some p => simp [hf] at h; exact ⟨p, List.mem_of_find?_eq_some hf, h⟩
+
 /-- **`create_index` success**: only the target label's entry changes; it now
 has a field of the requested type for every requested attribute, its progress
-is `(0, total)`, and it has a RediSearch spec. -/
+is `(0, total)`, and (for a Fulltext or Vector index) it has a RediSearch spec; a Range index makes
+no RediSearch call (#3751). -/
 theorem createIndex_ok (E : Env) (I : Ixr) (t : IType) (l : String) (as : List String) (tot : Nat)
-    (o : Option IdxOptions) (I' : Ixr) (h : createIndex E I t l as tot o = .ok I') :
+    (o : Option IdxOptions) (I' : Ixr) (hne : as ≠ []) (h : createIndex E I t l as tot o = .ok I') :
     (∀ l', l' ≠ l → I'.map.get l' = I.map.get l') ∧
     ∃ x, I'.map.get l = some x ∧ (∀ a ∈ as, x.hasFieldWithType a t = true) ∧
-      x.progressOf = (0, tot) ∧ x.hasRsIndex = true := by
+      x.progressOf = (0, tot) ∧ (t ≠ .range → x.hasRsIndex = true) := by
   unfold createIndex at h
   simp only at h
   split at h; · cases h
@@ -387,13 +411,19 @@ theorem createIndex_ok (E : Env) (I : Ixr) (t : IType) (l : String) (as : List S
   obtain ⟨-, hadd⟩ := addAttrs_spec t _ _ as _ [] x1 nf hr1
   split at h; · cases h
   next x2 hx2 =>
-  obtain ⟨hf2, hs2⟩ := specStep_ok _ _ _ _ _ _ _ _ _ hx2
+  have hvec : t = .vector → ∃ f ∈ x1.allFields, f.ty = .vector := by
+    intro ht
+    obtain ⟨a0, ha0⟩ := List.exists_mem_of_ne_nil as hne
+    obtain ⟨fs, hgf, f, hf, hft⟩ := (Idx.hasFieldWithType_iff x1 a0 t).1 (hadd a0 ha0)
+    obtain ⟨pr, hpm, hp2⟩ := amap_get_mem _ _ _ hgf
+    exact ⟨f, (Idx.allFields_mem x1 f).2 ⟨pr, hpm, hp2 ▸ hf⟩, ht ▸ hft⟩
+  obtain ⟨hf2, hs2, -⟩ := specStep_ok _ _ _ _ _ _ _ _ _ hvec hx2
   cases h
   obtain ⟨ff, fs, fp⟩ := finish_fields t (optParts E.lower o).1 (optParts E.lower o).2.1 tot x2
   obtain ⟨rf, rs, rp⟩ := regen_fields (I.map.get l) E.regenTo (finish t (optParts E.lower o).1 (optParts E.lower o).2.1 tot x2)
   refine ⟨fun l' hl' => by simp [AMap.get_upd, hl'], _, by simp [AMap.get_upd], fun a ha => ?_, rp.trans fp, ?_⟩
   · rw [hft_fields x1 _ (rf.trans (ff.trans hf2))]; exact hadd a ha
-  · simp only [Idx.hasRsIndex, rs, fs]; exact hs2
+  · intro ht; simp only [Idx.hasRsIndex, rs, fs]; exact hs2 ht
 
 /-! ## `drop_index`: never leaves an attribute with an empty field list -/
 
@@ -463,15 +493,40 @@ theorem dropIndex_spec (I : Ixr) (l : String) (as : List String) (t : IType) (to
     repeat' split
     all_goals first | exact key _ _ | (intro a gs hg; exact key _ _ a gs (by simpa [Idx.setProgress] using hg))
 
-theorem remove_spec (I : Ixr) (l l' : String) :
-    (I.remove l).map.get l' = if l' = l then none else I.map.get l' := by
-  unfold remove; split
-  · exact AMap.get_erase _ _ _
-  · next h =>
-    have h' : I.map.get l = none := by cases hg : I.map.get l <;> simp_all
-    by_cases hl : l' = l
-    · subst hl; simp [h']
-    · simp [hl]
+/-- **PROVEN** (`remove_if_empty`): a fieldless entry for `l` is erased, every
+other entry (and a filled entry for `l`) is untouched. -/
+theorem removeIfEmpty_spec (I : Ixr) (l l' : String) :
+    (I.removeIfEmpty l).map.get l' =
+      if l' = l ∧ (I.map.get l).any (·.indexCount == 0) then none else I.map.get l' := by
+  unfold removeIfEmpty; split
+  · next h => rw [AMap.get_erase]; by_cases hl : l' = l <;> simp [hl, h]
+  · next h => simp [h]
+
+/-- **PROVEN** (#3856): an entry a racing `CREATE INDEX` re-filled survives. -/
+theorem removeIfEmpty_keeps_filled (I : Ixr) (l : String) (x : Idx)
+    (hx : I.map.get l = some x) (hn : x.indexCount ≠ 0) :
+    (I.removeIfEmpty l).map.get l = some x := by
+  rw [removeIfEmpty_spec]; simp [hx, hn]
+
+/-- **PROVEN**: the old `remove_spec` contract still holds on the path
+`drop_index` → `drop_index_bg` with no interleaving: `drop_index` reported
+`remaining = 0`, so the entry is fieldless and `remove_if_empty` erases it. -/
+theorem dropIndex_removeIfEmpty_erases (I : Ixr) (l l' : String) (as : List String) (t : IType) (tot d : Nat)
+    (h : (I.dropIndex l as t tot).1 = some (d, 0)) :
+    ((I.dropIndex l as t tot).2.removeIfEmpty l).map.get l' =
+      if l' = l then none else I.map.get l' := by
+  have hs := dropIndex_spec I l as t tot
+  rw [removeIfEmpty_spec]
+  by_cases hl : l' = l
+  · subst hl
+    have hz : ((I.dropIndex l' as t tot).2.map.get l').any (·.indexCount == 0) = true := by
+      unfold dropIndex at h ⊢; split
+      · next h0 => simp [h0] at h
+      · next x0 h0 =>
+        simp only [h0, Option.some.injEq, Prod.mk.injEq] at h
+        simp only [AMap.get_upd, ite_true, Option.any_some, beq_iff_eq]; exact h.2
+    simp [hz]
+  · simp [hl, hs.2.1 l' hl]
 
 theorem lookups (I : Ixr) (l a : String) (t : IType) :
     I.hasFieldForLabel l a t = (I.map.get l).any (·.hasFieldWithType a t) ∧
@@ -561,11 +616,12 @@ theorem misc (I : Ixr) (g : Nat) :
   simp [writeLock, cancel, isCancelled, getGraph, setGraph]
 
 /-- `Indexer::recreate_index`: a no-op for an unknown label; otherwise only the
-label's entry changes, to a recreated index (fresh spec, bumped generation,
-same fields). -/
+label's entry changes, to a recreated index (a fresh spec when some field is not Range, bumped
+generation, same fields). -/
 theorem recreate_spec (E : Env) (I I' : Ixr) (l : String) (h : I.recreate E l = .ok I') :
     (∀ l', l' ≠ l → I'.map.get l' = I.map.get l') ∧
-    (∀ x, I.map.get l = some x → ∃ y, I'.map.get l = some y ∧ y.spec = some E.fresh ∧
+    (∀ x, I.map.get l = some x → ∃ y, I'.map.get l = some y ∧
+      ((Idx.allFieldsOf x.fields).any (fun f => f.ty != .range) = true → y.spec = some E.fresh) ∧
       y.fields = x.fields ∧ y.id = E.bumpTo) := by
   unfold recreate at h
   split at h
@@ -574,15 +630,18 @@ theorem recreate_spec (E : Env) (I I' : Ixr) (l : String) (h : I.recreate E l = 
     split at h; · cases h
     next y hy =>
     cases h
-    obtain ⟨s, f, -, i, -⟩ := Idx.recreateIndex_ok _ _ _ _ _ _ _ hy
+    obtain ⟨f, -, i, -, hs, -⟩ := Idx.recreateIndex_ok _ _ _ _ _ _ _ hy
     refine ⟨fun l' hl' => by simp [AMap.get_upd, hl'], fun x' hx' => ?_⟩
     rw [hx] at hx'; cases hx'
-    exact ⟨y, by simp [AMap.get_upd], s, by rw [f, Idx.cloneForUpdate_eq], i⟩
+    refine ⟨y, by simp [AMap.get_upd], ?_, by rw [f, Idx.cloneForUpdate_eq], i⟩
+    intro hany
+    rw [Idx.cloneForUpdate_eq] at hs
+    exact (hs hany).1
   · next hx => cases h; exact ⟨fun _ _ => rfl, fun x h => by rw [h] at hx; cases hx⟩
 
-/-! ## #3086 (73077bb4a): adding a field to an existing entry starts a new generation -/
+/-! ## Adding a field to an existing entry starts a new generation -/
 
-/-- `is_ticket_current` (`indexer.rs:698`). -/
+/-- `is_ticket_current` (`indexer.rs`). -/
 def isTicketCurrent (I : Ixr) (tk : Ticket) : Bool :=
   match I.map.get tk.label with | some x => x.id == tk.gen | none => false
 
@@ -609,10 +668,13 @@ theorem specStep_slots (E : Env) (t : IType) (label : String) (la : Option Strin
     (x2.slots = x1.slots ∧ x2.id = x1.id) ∨
       (x1.hasRsIndex = true ∧ x2.slots = x1.slots.bump E.bumpTo ∧ x2.id = E.bumpTo) := by
   unfold specStep at h
+  by_cases hr : t = .range
+  · simp only [hr, ite_true] at h; cases h; exact Or.inl ⟨rfl, rfl⟩
+  simp only [hr, ite_false] at h
   split at h
   · next hrs =>
     split at h
-    · obtain ⟨-, -, -, i, sl, -⟩ := Idx.recreateIndex_ok _ _ _ _ _ _ _ h
+    · obtain ⟨-, -, i, sl, -⟩ := Idx.recreateIndex_ok _ _ _ _ _ _ _ h
       exact Or.inr ⟨hrs, sl, i⟩
     · obtain ⟨-, -, -, sl, -⟩ := Idx.registerFields_ok _ _ _ _ _ h
       exact Or.inl ⟨sl, registerFields_id _ _ _ _ _ h⟩
@@ -705,9 +767,10 @@ theorem createIndex_new_entry (E : Env) (I : Ixr) (t : IType) (l : String) (as :
   · have : x1.hasRsIndex = false := by simp [Idx.hasRsIndex, sp1, Idx.default]
     rw [this] at hrs; cases hrs
 
-/-! ## BUG (new): a range index on an attribute that already has a fulltext
-index is never used correctly. `build_query_node` takes the attribute's *first*
-field (`queryField`), which is the fulltext field named `s`, not `range:s`. -/
+/-! ## W4-index-1 (fixed by #2527): a range index on an attribute that already has a
+fulltext index is queried through its Range field. `build_query_node` once took the
+attribute's *first* field, the fulltext `s`; `range_field` (`queryField`) picks the field
+whose type is `IndexType::Range`. -/
 
 def E0 : Env := { langOk := fun _ => true, tieredOk := true, fresh := 7, freshId := 1, bumpTo := 100,
                   regenTo := 101, lower := id }
@@ -720,13 +783,94 @@ def scenario : Option (Option Field) :=
     | .error _ => none
   | .error _ => none
 
-/-- Both `CREATE` calls succeed, the label reports a RANGE index on `s`, yet the
-field every range query is built against is the FULLTEXT one. Live:
-`CREATE FULLTEXT INDEX FOR (n:L) ON (n.s)` then `CREATE INDEX FOR (n:L) ON (n.s)`;
-`MATCH (n:L) WHERE n.s = 'foo'` → Rust `[]`, C `[2]` (also `>`, `IN`, inline `{s:..}`). -/
-theorem bug_range_after_fulltext :
-    scenario.map (·.map (fun f => (f.name, f.ty))) = some (some ("s", .fulltext)) := by
+/-- `CREATE FULLTEXT INDEX FOR (n:L) ON (n.s)` then `CREATE INDEX FOR (n:L) ON (n.s)`:
+both succeed and every range query on `n.s` is built against the RANGE field. -/
+theorem fixed_range_after_fulltext :
+    (scenario.map (·.map (fun f => f.ty))) = some (some .range) := by
   decide
+
+/-! ### The RediSearch-only predicates (#4133)
+
+`has_redisearch_indexes` / `has_redisearch_index` / `has_redisearch_attr` (`indexer.rs`) and
+`Graph::has_redisearch_indexes` (`graph.rs`): the `has_indices` / `has_index` /
+`has_indexed_attr` questions restricted to Fulltext and Vector fields. -/
+
+def hasRedisearchIndexes (I : Ixr) : Bool := I.map.any (·.2.hasRedisearchField)
+def hasRedisearchIndex (I : Ixr) (l : String) : Bool := (I.map.get l).any (·.hasRedisearchField)
+def hasRedisearchAttr (I : Ixr) (l a : String) : Bool :=
+  (I.map.get l).any fun x => (x.getFields a).any (·.any (·.ty != .range))
+
+/-- `Graph::has_redisearch_indexes`: the node indexer's or the edge indexer's. -/
+def graphHasRedisearchIndexes (nodes edges : Ixr) : Bool :=
+  nodes.hasRedisearchIndexes || edges.hasRedisearchIndexes
+
+theorem hasRedisearchIndexes_iff (I : Ixr) :
+    I.hasRedisearchIndexes = true ↔ ∃ p ∈ I.map, p.2.hasRedisearchField = true := by
+  simp [hasRedisearchIndexes]
+
+/-- Some index holds RediSearch fields only if there is an index at all. -/
+theorem hasRedisearchIndexes_imp (I : Ixr) (h : I.hasRedisearchIndexes = true) :
+    I.hasIndices = true := by
+  obtain ⟨p, hp, -⟩ := (hasRedisearchIndexes_iff I).1 h
+  rw [hasIndices_iff]; intro e; rw [e] at hp; simp at hp
+
+/-- An indexer of Range indexes only has no RediSearch index. -/
+theorem hasRedisearchIndexes_range_only (I : Ixr)
+    (h : ∀ p ∈ I.map, ∀ q ∈ p.2.fields, ∀ f ∈ q.2, f.ty = .range) :
+    I.hasRedisearchIndexes = false := by
+  cases e : I.hasRedisearchIndexes
+  · rfl
+  · obtain ⟨p, hp, hr⟩ := (hasRedisearchIndexes_iff I).1 e
+    rw [Idx.hasRedisearchField_range_only p.2 (h p hp)] at hr; cases hr
+
+theorem hasRedisearchIndex_spec (I : Ixr) (l : String) :
+    I.hasRedisearchIndex l = true ↔ ∃ x, I.map.get l = some x ∧ x.hasRedisearchField = true := by
+  simp only [hasRedisearchIndex]
+  cases I.map.get l <;> simp
+
+/-- `has_redisearch_index` implies `has_index`. -/
+theorem hasRedisearchIndex_imp (I : Ixr) (l : String) (h : I.hasRedisearchIndex l = true) :
+    I.hasIndex l = true := by
+  obtain ⟨x, hx, -⟩ := (hasRedisearchIndex_spec I l).1 h
+  simp [hasIndex, hx]
+
+theorem any_not_range (fs : List Field) :
+    (fs.any (·.ty != .range)) = (fs.any (·.ty == .fulltext) || fs.any (·.ty == .vector)) := by
+  induction fs with
+  | nil => rfl
+  | cons f fs ih =>
+    simp only [List.any_cons, ih]
+    generalize (fs.any fun x => x.ty == IType.fulltext) = a
+    generalize (fs.any fun x => x.ty == IType.vector) = b
+    cases f.ty <;> cases a <;> cases b <;> decide
+
+/-- `has_redisearch_attr` is `has_field_for_label` for Fulltext or Vector. -/
+theorem hasRedisearchAttr_spec (I : Ixr) (l a : String) :
+    I.hasRedisearchAttr l a = (I.hasFieldForLabel l a .fulltext || I.hasFieldForLabel l a .vector) := by
+  simp only [hasRedisearchAttr, hasFieldForLabel]
+  cases I.map.get l with
+  | none => rfl
+  | some x =>
+    simp only [Option.any_some, Idx.hasFieldWithType, Idx.getFields]
+    cases x.fields.get a with
+    | none => rfl
+    | some fs => exact any_not_range fs
+
+/-- `has_redisearch_attr` implies `has_indexed_attr`: a RediSearch field is an indexed one. -/
+theorem hasRedisearchAttr_imp (I : Ixr) (l a : String) (h : I.hasRedisearchAttr l a = true) :
+    I.hasIndexedAttr l a = true := by
+  simp only [hasRedisearchAttr, hasIndexedAttr] at *
+  cases hx : I.map.get l with
+  | none => simp [hx] at h
+  | some x =>
+    simp only [hx, Option.any_some, Idx.getFields] at h
+    simp only [Idx.containsField]
+    cases hf : x.fields.get a <;> simp_all
+
+theorem graphHasRedisearchIndexes_iff (nodes edges : Ixr) :
+    graphHasRedisearchIndexes nodes edges = true ↔
+      nodes.hasRedisearchIndexes = true ∨ edges.hasRedisearchIndexes = true := by
+  simp [graphHasRedisearchIndexes]
 
 end Ixr
 end IndexLayer.Meta
