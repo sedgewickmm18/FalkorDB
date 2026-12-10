@@ -99,7 +99,6 @@ ENV CC=${CC} \
 COPY native-deps           /data/native-deps
 COPY deps/native-deps.lock /data/deps/native-deps.lock
 COPY build/graphblas       /data/build/graphblas
-COPY build/redisearch      /data/build/redisearch
 COPY deps/GraphBLAS        /data/deps/GraphBLAS
 COPY deps/LAGraph          /data/deps/LAGraph
 COPY deps/RediSearch       /data/deps/RediSearch

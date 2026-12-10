@@ -458,6 +458,5 @@ pub fn watch_paths(root: &Path) -> Vec<PathBuf> {
         root.join(lock::LOCK_RELPATH),
         root.join("build/graphblas/GB_control.patch"),
         root.join("build/graphblas/PreJIT"),
-        root.join("build/redisearch/valkey_server_events.patch"),
     ]
 }

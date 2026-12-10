@@ -165,7 +165,6 @@ RUN cargo run --locked --manifest-path native-deps/Cargo.toml -- graphblas lagra
 FROM deps-base AS redisearch-build
 COPY native-deps           /src/native-deps
 COPY deps/native-deps.lock /src/deps/native-deps.lock
-COPY build/redisearch      /src/build/redisearch
 COPY deps/RediSearch       /src/deps/RediSearch
 RUN cargo run --locked --manifest-path native-deps/Cargo.toml -- redisearch
 
